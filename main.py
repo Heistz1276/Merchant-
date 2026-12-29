@@ -5,6 +5,7 @@ import os
 import random
 import re
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,11 +24,10 @@ logs = None
 purchases = None
 panels = None
 stock = None
-weekly = None
 
 
 async def connect(uri):
-    global balances, logs, purchases, panels, stock, weekly
+    global balances, logs, purchases, panels, stock
     client = AsyncMongoClient(uri)
     await client.admin.command("ping")
     database = client["merchant"]
@@ -36,9 +36,7 @@ async def connect(uri):
     purchases = database["purchases"]
     panels = database["panels"]
     stock = database["stock"]
-    weekly = database["weekly"]
     await stock.create_index([("guildId", 1), ("period", 1), ("item", 1)], unique=True)
-    await weekly.create_index([("guildId", 1), ("userId", 1), ("period", 1)], unique=True)
     # One balance per person per server, never duplicates
     await balances.create_index([("guildId", 1), ("userId", 1)], unique=True)
 
@@ -52,6 +50,16 @@ async def set_balance(guild_id, user_id, amount, by_id):
     old = before.get("rc", 0)
     await write_log(key, amount - old, amount, by_id)
     return old, before.get("infinite", False)
+
+
+# Sets RC to 0 and turns infinite off, for one person or the whole server
+async def reset_rc(guild_id, by_id, user_id=None):
+    key = {"guildId": str(guild_id)}
+    if user_id:
+        key["userId"] = str(user_id)
+    result = await balances.update_many(key, {"$set": {"rc": 0, "infinite": False}})
+    await write_log({**key, "reset": True}, 0, 0, by_id)
+    return result.matched_count
 
 
 async def set_infinite(guild_id, user_id, enabled, by_id):
@@ -146,6 +154,7 @@ DAILY_LIMIT = 500  # most RC one person can give per day (per server)
 RC_EMOJI = "🪙"
 MONEY_EMOJI = "💸"
 TICK_EMOJI = "✅"
+INVENTORY_EMOJI = "📦"
 
 
 def emoji():
@@ -365,7 +374,7 @@ class Merchant(discord.Client):
     async def setup_hook(self):
         await connect(os.environ["MONGODB_URI"])  # database before commands
         await self.load_emojis()
-        self.add_dynamic_items(StoreBuy, StoreSelect)  # panel buttons keep working after a restart
+        self.add_dynamic_items(StoreBuy, StorePolicy)  # panel buttons keep working after a restart
         rotate_store.start()
         await self.tree.sync()
 
@@ -375,6 +384,7 @@ class Merchant(discord.Client):
             "RC_EMOJI": ("rc", "rc_emoji.png"),
             "MONEY_EMOJI": ("money_wings", "money_wings.gif"),
             "TICK_EMOJI": ("blue_tick", "blue_tick.gif"),
+            "INVENTORY_EMOJI": ("inventory_box", "inventory_emoji.png"),
         }
         try:
             existing = await self.fetch_application_emojis()
@@ -468,7 +478,7 @@ async def on_tree_error(interaction, error):
 # ==================== The Raid Store
 STORE_PERIOD = 7 * 24 * 60 * 60  # the shop resets every week
 WEEK_OFFSET = 4 * 24 * 60 * 60   # so the reset is Monday 00:00 UTC
-WEEKLY_LIMIT = 2                 # purchases per person per week
+PANEL_LAYOUT = 2                 # raise this to redraw panels already posted
 MAX_STOCK = 15                   # each item restocks with 0 to this many
 
 # (name, price, description). The panel pictures show these prices, so change both together.
@@ -511,11 +521,6 @@ async def get_stock(guild_id, period):
                     pass
         left = {row["item"]: row["left"] async for row in stock.find(key)}
     return left
-
-
-async def bought_this_week(guild_id, user_id, period):
-    row = await weekly.find_one({"guildId": str(guild_id), "userId": str(user_id), "period": period}) or {}
-    return row.get("count", 0)
 
 
 def stock_label(amount):
@@ -568,9 +573,9 @@ async def store_panel(guild_id, period):
             discord.ui.TextDisplay(f"**{name}**\n`{price} RC` · {stock_label(left[i])}"),
             accessory=StoreBuy(i, period)))
     items.append(discord.ui.Separator())
-    items.append(discord.ui.TextDisplay(
-        f"**Restock** <t:{next_reset(period)}:R>\n-# {WEEKLY_LIMIT} purchases per person each week."))
-    items.append(discord.ui.ActionRow(StoreSelect(left)))
+    reset = next_reset(period)
+    items.append(discord.ui.TextDisplay(f"### Restocks <t:{reset}:R>\n-# <t:{reset}:F>"))
+    items.append(discord.ui.ActionRow(StorePolicy()))
     view.add_item(discord.ui.Container(*items))
     return view, files
 
@@ -582,7 +587,7 @@ async def refresh_panels(guild_id=None):
     """Redraws panels: one server's after a purchase, or any from an older week."""
     async with panel_lock:
         period = store_period()
-        query = {} if guild_id else {"period": {"$ne": period}}
+        query = {} if guild_id else {"$or": [{"period": {"$ne": period}}, {"layout": {"$ne": PANEL_LAYOUT}}]}
         async for panel in panels.find(query):
             try:
                 server = panel.get("guildId")
@@ -595,109 +600,172 @@ async def refresh_panels(guild_id=None):
                 view, files = await store_panel(server, period)
                 message = client.get_partial_messageable(panel["channelId"]).get_partial_message(panel["messageId"])
                 await message.edit(view=view, attachments=files)
-                await panels.update_one({"_id": panel["_id"]}, {"$set": {"period": period}})
+                await panels.update_one({"_id": panel["_id"]}, {"$set": {"period": period, "layout": PANEL_LAYOUT}})
             except discord.NotFound:
                 await panels.delete_one({"_id": panel["_id"]})  # the panel was deleted
             except Exception as error:
                 print("Couldn't update a store panel:", error)
 
 
-def refusal_for(name, left, used):
-    """The card explaining why this can't be bought, or None."""
-    if used >= WEEKLY_LIMIT:
-        return notice("Weekly Limit Reached",
-                      f"You've already bought {WEEKLY_LIMIT} items this week.\n"
-                      f"-# Resets <t:{next_reset(store_period())}:R>.")
-    if left < 1:
-        return notice("Sold Out", f"**{name}** is sold out.\n-# Restocks <t:{next_reset(store_period())}:R>.")
-    return None
+POLICY = """## Policy and Terms
+**1. No refunds.** Once you confirm a purchase it is final. Raid Coins are not returned and items cannot be exchanged.
+**2. Check before you confirm.** Make sure the item and quantity are correct.
+**3. Inventory.** Purchased items stay in your inventory until you redeem them. Use /inventory to see them.
+**4. Redeeming.** A redemption is final. The server team will deliver the item after you redeem it.
+**5. Stock.** Stock is limited, shared by the whole server and restocked every week. An item is not reserved until you confirm.
+**6. No real money value.** Raid Coins and items cannot be exchanged for money.
+**7. Fair use.** Coins or items gained through bugs or abuse may be removed by the server team.
+**8. Changes.** Prices, items and these terms may change at any time."""
 
 
-async def offer(interaction, index):
+def sold_out(name):
+    return notice("Sold Out", f"**{name}** is sold out.\n-# Restocks <t:{next_reset(store_period())}:R>.")
+
+
+class QuantityModal(discord.ui.Modal):
+    def __init__(self, index, period):
+        super().__init__(title=f"Buy {ITEMS[index][0]}", timeout=120)
+        self.index, self.period = index, period
+        self.quantity = discord.ui.TextInput(label="Quantity", placeholder="Enter a number", default="1", max_length=2)
+        self.add_item(self.quantity)
+
+    async def on_submit(self, interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await offer(interaction, self.index, self.period, self.quantity.value.strip())
+
+    async def on_error(self, interaction, error):
+        print("Quantity box failed:", error)
+        await interaction.followup.send(ERROR, ephemeral=True)
+
+
+async def offer(interaction, index, period, typed):
     """Private confirm card before any RC is taken."""
+    async def say(content):
+        await interaction.followup.send(content, ephemeral=True)
+
     name, price, description = ITEMS[index]
-    period = store_period()
+    if period != store_period():
+        return await say("The shop just reset. Try again in a minute.")
+    if not re.fullmatch(r"[0-9]+", typed) or int(typed) < 1:
+        return await say("Enter a whole number, 1 or more.")
+    quantity = int(typed)
     left = (await get_stock(interaction.guild_id, period))[index]
-    used = await bought_this_week(interaction.guild_id, interaction.user.id, period)
     rc, _, infinite = await get_wallet(interaction.guild_id, interaction.user.id)
-    view = refusal_for(name, left, used)
-    if view is None:
-        if not infinite and rc < price:
-            view = notice("Not Enough RC", f"**{name}** costs `{price} RC`. You have `{rc} RC`.")
-        else:
-            view = BuyConfirm(interaction.user.id, index, "∞" if infinite else rc, left, used)
+    total = price * quantity
+    if left < 1:
+        view = sold_out(name)
+    elif quantity > left:
+        view = notice("Not Enough Stock", f"Only `{left}` of **{name}** left.")
+    elif not infinite and rc < total:
+        view = notice("Not Enough RC", f"{quantity} × **{name}** costs `{total} RC`. You have `{rc} RC`.")
+    else:
+        view = BuyConfirm(interaction.user.id, index, period, quantity, "∞" if infinite else rc, left)
     await interaction.followup.send(view=view, ephemeral=True)
 
 
-async def purchase(guild_id, user_id, index):
-    """Returns (status, balance). Status is "ok", "limit", "sold_out" or "poor"."""
+async def purchase(guild_id, user_id, index, quantity, period):
+    """Returns (status, balance). Status is "ok", "expired", "stock" or "poor"."""
+    if period != store_period():
+        return "expired", None
     name, price, _ = ITEMS[index]
-    period = store_period()
+    total = price * quantity
     key = {"guildId": str(guild_id), "userId": str(user_id)}
-    week = {**key, "period": period}
-    await get_stock(guild_id, period)
     item = {"guildId": str(guild_id), "period": period, "item": index}
 
-    # Each step checks and takes at once, so spam-clicking can't get extra
-    try:
-        await weekly.update_one(week, {"$setOnInsert": {"count": 0}}, upsert=True)
-    except DuplicateKeyError:
-        pass
-    if await weekly.find_one_and_update(
-            {**week, "count": {"$lt": WEEKLY_LIMIT}}, {"$inc": {"count": 1}}) is None:
-        return "limit", None
+    # Check and take in one step, so spam-clicking can't get extra
+    if await stock.find_one_and_update(
+            {**item, "left": {"$gte": quantity}}, {"$inc": {"left": -quantity}}) is None:
+        return "stock", None
 
-    took_stock, row, paid = False, None, 0
+    row, paid, order = None, 0, uuid.uuid4().hex
     try:
-        took_stock = await stock.find_one_and_update(
-            {**item, "left": {"$gt": 0}}, {"$inc": {"left": -1}}) is not None
-        if not took_stock:
-            await weekly.update_one(week, {"$inc": {"count": -1}})
-            return "sold_out", None
-
         row = await balances.find_one_and_update(
-            {**key, "$or": [{"infinite": True}, {"rc": {"$gte": price}}]},
-            [{"$set": {"rc": {"$cond": [{"$eq": ["$infinite", True]}, "$rc", {"$subtract": ["$rc", price]}]}}}],
+            {**key, "$or": [{"infinite": True}, {"rc": {"$gte": total}}]},
+            [{"$set": {"rc": {"$cond": [{"$eq": ["$infinite", True]}, "$rc", {"$subtract": ["$rc", total]}]}}}],
             return_document=ReturnDocument.AFTER)
         if row is None:
-            await stock.update_one(item, {"$inc": {"left": 1}})
-            await weekly.update_one(week, {"$inc": {"count": -1}})
+            await stock.update_one(item, {"$inc": {"left": quantity}})
             return "poor", None
 
-        paid = 0 if row.get("infinite", False) else price
-        await purchases.insert_one({**key, "item": name, "price": paid,
-                                    "at": datetime.now(timezone.utc)})
+        infinite = row.get("infinite", False)
+        paid = 0 if infinite else total
+        # one record per unit, so each can be redeemed on its own
+        await purchases.insert_many([
+            {**key, "item": name, "price": 0 if infinite else price, "order": order,
+             "redeemed": False, "at": datetime.now(timezone.utc)} for _ in range(quantity)])
     except Exception:  # undo whatever was already taken
+        await purchases.delete_many({"order": order})
         if paid:
             await balances.update_one(key, {"$inc": {"rc": paid}})
-        if took_stock:
-            await stock.update_one(item, {"$inc": {"left": 1}})
-        await weekly.update_one(week, {"$inc": {"count": -1}})
+        await stock.update_one(item, {"$inc": {"left": quantity}})
         raise
-    await write_log({**key, "item": name}, -paid, row["rc"], user_id)
+    await write_log({**key, "item": name, "quantity": quantity}, -paid, row["rc"], user_id)
     return "ok", "∞" if row.get("infinite", False) else row["rc"]
 
 
-# Built from the purchase records, so the same item stacks
+# Items bought and not redeemed yet
 async def get_inventory(guild_id, user_id):
     """Returns {item name: quantity}."""
     owned = {}
-    async for row in purchases.find({"guildId": str(guild_id), "userId": str(user_id)}):
+    async for row in purchases.find({"guildId": str(guild_id), "userId": str(user_id), "redeemed": {"$ne": True}}):
         owned[row["item"]] = owned.get(row["item"], 0) + 1
     return owned
 
 
-class BuyConfirm(discord.ui.LayoutView):
-    def __init__(self, user_id, index, balance, left, used):
+async def redeem(guild_id, user_id, name):
+    """Uses up one of an item. Returns False if they have none."""
+    return await purchases.find_one_and_update(
+        {"guildId": str(guild_id), "userId": str(user_id), "item": name, "redeemed": {"$ne": True}},
+        {"$set": {"redeemed": True, "redeemedAt": datetime.now(timezone.utc)}}) is not None
+
+
+INVENTORY_PICTURE = "inventory_emoji.png"
+
+
+def inventory_card(display_name, owned, *extra):
+    lines = "\n".join(f"**{item}** × {count}" for item, count in sorted(owned.items()))
+    return discord.ui.Container(
+        discord.ui.Section(
+            text(f"### {INVENTORY_EMOJI} {display_name}'s Inventory\n{lines or 'Nothing here yet.'}"),
+            accessory=discord.ui.Thumbnail(f"attachment://{INVENTORY_PICTURE}")),
+        *extra)
+
+
+class InventoryView(discord.ui.LayoutView):
+    """Inventory with a menu to redeem items (only shown to its owner)."""
+
+    def __init__(self, user_id, display_name, owned):
+        super().__init__(timeout=180)
+        self.user_id, self.display_name = user_id, display_name
+        extra = []
+        if owned:
+            descriptions = {name: description for name, _, description in ITEMS}
+            self.menu = discord.ui.Select(
+                placeholder="Select an item to redeem...",
+                options=[discord.SelectOption(label=f"{name} × {count}", value=name,
+                                              description=descriptions.get(name))
+                         for name, count in sorted(owned.items())])
+            self.menu.callback = self.pick
+            extra = [discord.ui.Separator(), discord.ui.ActionRow(self.menu)]
+        self.add_item(inventory_card(display_name, owned, *extra))
+
+    async def interaction_check(self, interaction):
+        return interaction.user.id == self.user_id
+
+    async def pick(self, interaction):
+        await interaction.response.send_message(
+            view=RedeemConfirm(self.user_id, self.menu.values[0]), ephemeral=True)
+
+
+class RedeemConfirm(discord.ui.LayoutView):
+    def __init__(self, user_id, name):
         super().__init__(timeout=60)
-        self.user_id, self.index, self.done = user_id, index, False
-        name, price, description = ITEMS[index]
-        yes = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success)
+        self.user_id, self.name, self.done = user_id, name, False
+        yes = discord.ui.Button(label="Redeem 1", style=discord.ButtonStyle.success)
         no = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
         yes.callback, no.callback = self.confirm, self.cancel
         self.add_item(discord.ui.Container(
-            text(f"### Buy {name}?\n{description}\n\n**Price:** `{price} RC`\n**Your balance:** `{balance} RC`\n"
-                 f"**In stock:** `{left}`\n**Your purchases left this week:** `{WEEKLY_LIMIT - used}`"),
+            text(f"### Redeem {name}?\nThis cannot be undone."),
             discord.ui.ActionRow(yes, no)))
 
     async def confirm(self, interaction):
@@ -706,28 +774,71 @@ class BuyConfirm(discord.ui.LayoutView):
         self.done = True
         self.stop()
         await interaction.response.defer()
-        name, price, _ = ITEMS[self.index]
         try:
-            status, balance = await purchase(interaction.guild_id, self.user_id, self.index)
+            used = await redeem(interaction.guild_id, self.user_id, self.name)
+        except Exception as error:
+            print("Redeem failed:", error)
+            await interaction.edit_original_response(view=notice("Redeem Failed", "Check /inventory and try again."))
+            return
+        if not used:
+            await interaction.edit_original_response(view=notice("Nothing To Redeem", f"You have no **{self.name}** left."))
+            return
+        await interaction.edit_original_response(view=notice(
+            "Redeemed", f"You redeemed 1 × **{self.name}**. Run `/inventory` to see what's left."))
+        try:  # public message, so the owner sees what to hand out
+            await interaction.channel.send(view=notice(
+                "Redeem Request", f"{interaction.user.mention} redeemed **{self.name}**."))
+        except discord.HTTPException as error:
+            print("Couldn't post the redeem request:", error)
+            await interaction.followup.send(
+                "I couldn't post the request here. Please tell the server owner.", ephemeral=True)
+
+    async def cancel(self, interaction):
+        if self.done or interaction.user.id != self.user_id:
+            return
+        self.done = True
+        self.stop()
+        await interaction.response.edit_message(view=notice("Cancelled", "Nothing was redeemed."))
+
+
+class BuyConfirm(discord.ui.LayoutView):
+    def __init__(self, user_id, index, period, quantity, balance, left):
+        super().__init__(timeout=60)
+        self.user_id, self.index, self.done = user_id, index, False
+        self.period, self.quantity = period, quantity
+        name, price, description = ITEMS[index]
+        yes = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success)
+        no = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
+        yes.callback, no.callback = self.confirm, self.cancel
+        self.add_item(discord.ui.Container(
+            text(f"### Buy {quantity} × {name}?\n{description}\n\n**Total:** `{price * quantity} RC`\n"
+                 f"**Your balance:** `{balance} RC`\n**In stock:** `{left}`\n-# No refunds."),
+            discord.ui.ActionRow(yes, no)))
+
+    async def confirm(self, interaction):
+        if self.done or interaction.user.id != self.user_id:
+            return
+        self.done = True
+        self.stop()
+        await interaction.response.defer()
+        name = ITEMS[self.index][0]
+        try:
+            status, balance = await purchase(
+                interaction.guild_id, self.user_id, self.index, self.quantity, self.period)
         except Exception as error:
             print("Purchase failed:", error)
             await interaction.edit_original_response(view=notice("Purchase Failed", "Check your balance and try again."))
             return
-        if status == "poor":
-            await interaction.edit_original_response(view=notice("Not Enough RC", f"**{name}** costs `{price} RC`."))
-            return
         if status != "ok":
-            await interaction.edit_original_response(view=refusal_for(
-                name, 0, WEEKLY_LIMIT if status == "limit" else 0))
+            reason = {"expired": "The shop reset. No RC was taken.",
+                      "stock": f"Not enough **{name}** left. No RC was taken.",
+                      "poor": "You don't have enough RC."}[status]
+            await interaction.edit_original_response(view=notice("Purchase Failed", reason))
             return
         await interaction.edit_original_response(view=notice(
             "Purchase Complete",
-            f"You bought **{name}**. It's in your `/inventory`.\n**Balance left:** `{balance} RC`"))
-        try:  # public receipt, so the owner sees what to hand out
-            await interaction.channel.send(view=notice(
-                "New Purchase", f"{interaction.user.mention} bought **{name}** for `{price} RC`."))
-        except discord.HTTPException as error:
-            print("Couldn't post the receipt:", error)
+            f"**{self.quantity} × {name}** added to your inventory. Redeem it with `/inventory`.\n"
+            f"**Balance left:** `{balance} RC`"))
         try:
             await refresh_panels(interaction.guild_id)  # show the new quantity
         except Exception as error:
@@ -752,27 +863,23 @@ class StoreBuy(discord.ui.DynamicItem[discord.ui.Button], template=r"store:buy:(
         return cls(int(match["item"]), int(match["period"]))
 
     async def callback(self, interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
         if self.period != store_period():
-            await interaction.followup.send("The featured items just changed. Try again in a minute.", ephemeral=True)
+            await interaction.response.send_message("The shop just reset. Try again in a minute.", ephemeral=True)
             return
-        await offer(interaction, self.index)
+        await interaction.response.send_modal(QuantityModal(self.index, self.period))
 
 
-class StoreSelect(discord.ui.DynamicItem[discord.ui.Select], template=r"store:pick"):
-    def __init__(self, left=None):
-        super().__init__(discord.ui.Select(
-            custom_id="store:pick", placeholder="Browse all items",
-            options=[discord.SelectOption(label=f"{name} - {price} RC" + (f" ({stock_label(left[i])})" if left else ""), value=str(i), description=description)
-                     for i, (name, price, description) in enumerate(ITEMS)]))
+class StorePolicy(discord.ui.DynamicItem[discord.ui.Button], template=r"store:policy"):
+    def __init__(self):
+        super().__init__(discord.ui.Button(label="Policy and Terms", style=discord.ButtonStyle.secondary,
+                                           custom_id="store:policy"))
 
     @classmethod
     async def from_custom_id(cls, interaction, item, match, /):
         return cls()
 
     async def callback(self, interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await offer(interaction, int(self.item.values[0]))
+        await interaction.response.send_message(view=card(text(POLICY)), ephemeral=True)
 
 
 @tasks.loop(seconds=60)
@@ -799,7 +906,8 @@ async def paste(interaction: discord.Interaction):
         period = store_period()
         view, files = await store_panel(interaction.guild_id, period)
         message = await interaction.channel.send(view=view, files=files)
-        await panels.insert_one({"guildId": str(interaction.guild_id), "channelId": message.channel.id, "messageId": message.id, "period": period})
+        await panels.insert_one({"guildId": str(interaction.guild_id), "channelId": message.channel.id, "messageId": message.id, "period": period,
+                                 "layout": PANEL_LAYOUT})
     except Exception as error:
         print("Paste failed:", error)
         await interaction.followup.send(
@@ -808,15 +916,36 @@ async def paste(interaction: discord.Interaction):
     await interaction.followup.send("Store posted.", ephemeral=True)
 
 
-@client.tree.command(name="inventory", description="See the items you bought from the Raid Store")
+@client.tree.command(name="inventory", description="See and redeem your items")
 @app_commands.guild_only()
 async def inventory(interaction: discord.Interaction, user: discord.User = None):
-    await interaction.response.defer()
     target = user or interaction.user
+    own = target.id == interaction.user.id
+    await interaction.response.defer(ephemeral=own)
     name = discord.utils.escape_markdown(target.display_name)
     owned = await get_inventory(interaction.guild_id, target.id)
-    lines = "\n".join(f"**{item}** × {count}" for item, count in sorted(owned.items()))
-    await interaction.followup.send(view=notice(f"🎒 {name}'s Inventory", lines or "Nothing here yet."))
+    if own:
+        view = InventoryView(target.id, name, owned)
+    else:
+        view = discord.ui.LayoutView()
+        view.add_item(inventory_card(name, owned))
+    picture = discord.File(Path(__file__).with_name(INVENTORY_PICTURE), filename=INVENTORY_PICTURE)
+    await interaction.followup.send(view=view, file=picture, ephemeral=own)
+
+
+@client.tree.command(name="reset-rc", description="Reset Raid Coins to 0 (owner only)")
+@app_commands.describe(user="Reset one person", everyone="Set to True to reset the whole server")
+@app_commands.guild_only()
+async def reset_rc_command(interaction: discord.Interaction, user: discord.User = None, everyone: bool = False):
+    if not is_owner(interaction.user.id):
+        await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
+        return
+    if (user is None) != everyone:  # exactly one of the two
+        await interaction.response.send_message("Pick a user, or set everyone to True (not both).", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    count = await reset_rc(interaction.guild_id, interaction.user.id, user.id if user else None)
+    await interaction.followup.send(f"Reset {count} balance(s) to 0 RC.", ephemeral=True)
 
 
 client.run(os.environ["DISCORD_TOKEN"])
