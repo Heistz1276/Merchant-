@@ -456,7 +456,6 @@ async def on_tree_error(interaction, error):
 
 # ==================== The Raid Store
 STORE_PERIOD = 3 * 60 * 60  # the two featured items change every 3 hours
-STORE_GOLD = discord.Colour(0x8C2C1E)
 
 # (name, price, description). The panel pictures show these prices, so change both together.
 ITEMS = [
@@ -491,14 +490,18 @@ def store_panel(period):
         gallery.add_item(media=f"attachment://{filename}")
         return gallery
 
-    items.append(picture(f"panel_{number + 1}.png"))
-    items.append(discord.ui.ActionRow(*[StoreBuy(i, period) for i in FEATURED[number]]))
     if Path(__file__).with_name("store.gif").is_file():
         items.append(picture("store.gif"))
+    items.append(picture(f"panel_{number + 1}.png"))
+    for i in FEATURED[number]:  # name on the left, Buy button on the right
+        name, price, _ = ITEMS[i]
+        items.append(discord.ui.Separator())
+        items.append(discord.ui.Section(
+            discord.ui.TextDisplay(f"**{name}**\n`{price} RC`"), accessory=StoreBuy(i, period)))
     items.append(discord.ui.Separator())
     items.append(discord.ui.TextDisplay(f"**New items** <t:{(period + 1) * STORE_PERIOD}:R>"))
     items.append(discord.ui.ActionRow(StoreSelect()))
-    view.add_item(discord.ui.Container(*items, accent_colour=STORE_GOLD))
+    view.add_item(discord.ui.Container(*items))
     return view, files
 
 
@@ -507,7 +510,7 @@ async def offer(interaction, index):
     name, price, description = ITEMS[index]
     rc, _, infinite = await get_wallet(interaction.guild_id, interaction.user.id)
     if not infinite and rc < price:
-        view = notice("Not Enough RC", f"**{name}** costs `{price} RC`. You have `{rc} RC`.", STORE_GOLD)
+        view = notice("Not Enough RC", f"**{name}** costs `{price} RC`. You have `{rc} RC`.")
     else:
         view = BuyConfirm(interaction.user.id, index, "∞" if infinite else rc)
     await interaction.followup.send(view=view, ephemeral=True)
@@ -546,7 +549,7 @@ class BuyConfirm(discord.ui.LayoutView):
         yes.callback, no.callback = self.confirm, self.cancel
         self.add_item(discord.ui.Container(
             text(f"### Buy {name}?\n{description}\n\n**Price:** `{price} RC`\n**Your balance:** `{balance} RC`"),
-            discord.ui.ActionRow(yes, no), accent_colour=STORE_GOLD))
+            discord.ui.ActionRow(yes, no)))
 
     async def confirm(self, interaction):
         if self.done or interaction.user.id != self.user_id:
@@ -565,10 +568,10 @@ class BuyConfirm(discord.ui.LayoutView):
             await interaction.edit_original_response(view=notice("Not Enough RC", f"**{name}** costs `{price} RC`."))
             return
         await interaction.edit_original_response(view=notice(
-            "Purchase Complete", f"You bought **{name}**.\n**Balance left:** `{left} RC`", discord.Colour.green()))
+            "Purchase Complete", f"You bought **{name}**.\n**Balance left:** `{left} RC`"))
         try:  # public receipt, so the owner sees what to hand out
             await interaction.channel.send(view=notice(
-                "New Purchase", f"{interaction.user.mention} bought **{name}** for `{price} RC`.", STORE_GOLD))
+                "New Purchase", f"{interaction.user.mention} bought **{name}** for `{price} RC`."))
         except discord.HTTPException as error:
             print("Couldn't post the receipt:", error)
 
@@ -582,7 +585,7 @@ class BuyConfirm(discord.ui.LayoutView):
 
 class StoreBuy(discord.ui.DynamicItem[discord.ui.Button], template=r"store:buy:(?P<item>\d+):(?P<period>\d+)"):
     def __init__(self, item, period):
-        super().__init__(discord.ui.Button(label=f"Buy {ITEMS[item][0]}", style=discord.ButtonStyle.success,
+        super().__init__(discord.ui.Button(label="Buy", style=discord.ButtonStyle.success,
                                            custom_id=f"store:buy:{item}:{period}"))
         self.index, self.period = item, period
 
