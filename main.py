@@ -1223,7 +1223,7 @@ class InventoryView(GuardedView):
         intro = "Use, gift or trade your items." if owned else "Nothing here yet. Buy something from the store."
         if backups:
             intro += f"\n**Extra backup requests ready:** {backups}"
-        parts = [text(f"### {INVENTORY_EMOJI} Your Inventory\n{intro}")]
+        parts = [text(f"### {INVENTORY_EMOJI} Your inventory\n-# {intro}")]
 
         if owned:
             parts.append(discord.ui.Separator())
@@ -1244,7 +1244,7 @@ class InventoryView(GuardedView):
                     button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary)
                     button.callback = self.opener(view, name)
                     buttons.append(button)
-            parts += [text(f"**{name}** × {owned[name]}"), discord.ui.ActionRow(*buttons)]
+            parts += [text(f"**{name}**  `× {owned[name]}`"), discord.ui.ActionRow(*buttons)]
 
         if pages > 1:
             turns = []
@@ -1648,6 +1648,72 @@ async def inventory(interaction: discord.Interaction):
     await interaction.followup.send(view=view, ephemeral=True)
 
 
+# ==================== pictures for gifting and trading
+TRADE_SECONDS = 60
+GOLD, GREEN, RED, GREY = (245, 190, 72), (67, 200, 129), (237, 84, 90), (140, 143, 152)
+
+
+def plain_name(user):
+    """The display name if the picture font can draw it, else the username."""
+    return user.display_name if user.display_name.isascii() else user.name
+
+
+def fit_text(draw, xy, words, size, width, colour, font="font_extrabold.ttf"):
+    path = str(Path(__file__).with_name(font))
+    face = ImageFont.truetype(path, size)
+    while draw.textlength(words, font=face) > width and size > 18:
+        size -= 2
+        face = ImageFont.truetype(path, size)
+    while draw.textlength(words, font=face) > width:
+        words = words[:-4] + "..."
+    draw.text(xy, words, font=face, fill=colour, anchor="mm")
+
+
+def draw_deal(left, right, colour=GOLD, stamp_text=None, one_way=False):
+    """left and right are (heading, item). Returns PNG bytes."""
+    image = Image.new("RGB", (1000, 320), (24, 25, 30))
+    draw = ImageDraw.Draw(image)
+    for x, (heading, item) in ((24, left), (576, right)):
+        draw.rounded_rectangle((x, 28, x + 400, 292), 28, fill=(37, 39, 47), outline=colour, width=4)
+        middle = x + 200
+        fit_text(draw, (middle, 80), heading, 34, 360, (185, 188, 198), "font_bold.ttf")
+        draw.line((x + 60, 122, x + 340, 122), fill=(62, 65, 76), width=3)
+        fit_text(draw, (middle, 176), "1 \u00d7", 40, 360, colour)
+        fit_text(draw, (middle, 238), item, 50, 360, (255, 255, 255))
+
+    # the badge in the middle: one arrow for a gift, two for a trade
+    draw.ellipse((436, 96, 564, 224), fill=(24, 25, 30), outline=colour, width=5)
+    for y, way in ((160, 1),) if one_way else ((140, 1), (180, -1)):
+        tip = 500 + 36 * way
+        draw.line((500 - 36 * way, y, tip - 8 * way, y), fill=colour, width=9)
+        draw.polygon([(tip, y), (tip - 22 * way, y - 17), (tip - 22 * way, y + 17)], fill=colour)
+
+    if stamp_text:
+        image = Image.blend(image, Image.new("RGB", image.size), 0.45)  # dim the offer
+        layer = Image.new("RGBA", image.size)
+        pen = ImageDraw.Draw(layer)
+        face = ImageFont.truetype(str(Path(__file__).with_name("font_extrabold.ttf")), 72)
+        half = pen.textlength(stamp_text, font=face) / 2 + 40
+        pen.rounded_rectangle((500 - half, 100, 500 + half, 220), 20, fill=(24, 25, 30, 245),
+                              outline=colour, width=8)
+        pen.text((500, 160), stamp_text, font=face, fill=colour, anchor="mm")
+        layer = layer.rotate(7, resample=Image.BICUBIC)
+        image = Image.alpha_composite(image.convert("RGBA"), layer).convert("RGB")
+
+    output = io.BytesIO()
+    image.save(output, "PNG")
+    return output.getvalue()
+
+
+async def deal_file(*args, **kwargs):
+    data = await asyncio.to_thread(draw_deal, *args, **kwargs)
+    return discord.File(io.BytesIO(data), filename="deal.png")
+
+
+def picture():
+    return discord.ui.MediaGallery(discord.MediaGalleryItem("attachment://deal.png"))
+
+
 # ==================== gifting and trading
 GIFTS_PER_DAY = 5
 TRADES_PER_DAY = 3
@@ -1764,10 +1830,12 @@ class GiftView(OwnedView):
         self.menu = discord.ui.UserSelect(placeholder="Who gets it?")
         self.menu.callback = self.choose
         self.add_item(discord.ui.Container(
-            text(f"### Gift {name}\nThis cannot be undone."),
+            text(f"### 🎁 Gift {name}"),
             discord.ui.ActionRow(self.menu),
+            text("-# This cannot be undone."),
             discord.ui.ActionRow(self.button("Send gift", self.send, discord.ButtonStyle.success),
-                                 self.button("Cancel", self.cancel))))
+                                 self.button("Cancel", self.cancel)),
+            accent_colour=discord.Colour.gold()))
 
     async def choose(self, interaction):
         self.target = self.menu.values[0]
@@ -1787,7 +1855,20 @@ class GiftView(OwnedView):
         result = {"ok": f"**{self.name}** was sent to {self.target.mention}.",
                   "limit": f"You used all {GIFTS_PER_DAY} gifts today. Resets at midnight India time.",
                   "gone": f"You have no **{self.name}** left."}[status]
-        await interaction.edit_original_response(view=notice("Gift", result))
+        if status != "ok":
+            await interaction.edit_original_response(view=notice("Gift", result))
+            return
+        try:
+            file = await deal_file(
+                (f"{plain_name(interaction.user)} sends", self.name),
+                (f"{plain_name(self.target)} receives", self.name),
+                GREEN, one_way=True)
+            sent = card(text("### 🎁 Gift sent"), picture(), text(f"-# {result}"),
+                        color=discord.Colour.green())
+            await interaction.edit_original_response(view=sent, attachments=[file])
+        except Exception as error:  # the gift already moved, so still say so
+            print("Gift picture failed:", error)
+            await interaction.edit_original_response(view=notice("Gift sent", result))
         if status == "ok":
             await log_transfer(interaction.guild, "Gift",
                                f"**From:** <@{self.user_id}>\n**To:** {self.target.mention}\n**Item:** {self.name}")
@@ -1802,8 +1883,9 @@ class TradeView(OwnedView):
         self.people = discord.ui.UserSelect(placeholder="Trade with who?")
         self.people.callback = self.choose_member
         self.add_item(discord.ui.Container(
-            text(f"### Trade {name}"), discord.ui.ActionRow(self.people),
-            discord.ui.ActionRow(self.button("Cancel", self.cancel))))
+            text(f"### 🔁 Trade {name}\n-# Step 1 of 2: choose a member."), discord.ui.ActionRow(self.people),
+            discord.ui.ActionRow(self.button("Cancel", self.cancel)),
+            accent_colour=discord.Colour.gold()))
 
     async def choose_member(self, interaction):
         target = self.people.values[0]
@@ -1820,9 +1902,11 @@ class TradeView(OwnedView):
         self.items.callback = self.choose_item
         self.clear_items()
         self.add_item(discord.ui.Container(
-            text(f"### Trade {self.name} with {target.mention}"), discord.ui.ActionRow(self.items),
+            text(f"### 🔁 Trade {self.name} with {target.mention}\n-# Step 2 of 2: choose what you want."),
+            discord.ui.ActionRow(self.items),
             discord.ui.ActionRow(self.button("Send offer", self.send, discord.ButtonStyle.success),
-                                 self.button("Cancel", self.cancel))))
+                                 self.button("Cancel", self.cancel)),
+            accent_colour=discord.Colour.gold()))
         await interaction.response.edit_message(view=self)
 
     async def choose_item(self, interaction):
@@ -1838,26 +1922,53 @@ class TradeView(OwnedView):
         self.done = True
         self.stop()
         await interaction.response.defer()
-        offer_view = TradeOffer(self.user_id, self.name, self.target.id, self.want)
         try:
-            offer_view.message = await interaction.channel.send(
-                view=offer_view, allowed_mentions=discord.AllowedMentions(users=[self.target]))
-            result = "Offer posted. It expires in 5 minutes."
+            number = await next_number(interaction.guild_id, "trade")
+            offer = TradeOffer(number, interaction.user, self.name, self.target, self.want)
+            offer.message = await interaction.channel.send(
+                view=offer, file=await offer.file(),
+                allowed_mentions=discord.AllowedMentions(users=[self.target]))
+            result = f"Offer posted. It expires in {TRADE_SECONDS} seconds."
         except discord.HTTPException:
-            result = "I can't send messages in this channel."
+            self.done = True
+            result = "I can't post here. I need Send Messages and Attach Files in this channel."
         await interaction.edit_original_response(view=notice("Trade", result))
 
 
 class TradeOffer(OwnedView):
     """The public card. Only the person being asked can answer."""
 
-    def __init__(self, sender_id, give, target_id, want):
-        super().__init__(target_id, timeout=300)
-        self.sender_id, self.give, self.want, self.message = sender_id, give, want, None
+    def __init__(self, number, sender, give, target, want):
+        super().__init__(target.id, timeout=TRADE_SECONDS)
+        self.sender_id, self.give, self.want, self.message = sender.id, give, want, None
+        self.title = f"### Trade offer #{number:03d}"
+        self.sides = ((f"{plain_name(sender)} gives", give), (f"{plain_name(target)} gives", want))
+        ends = int(time.time()) + TRADE_SECONDS
         self.add_item(discord.ui.Container(
-            text(f"### Trade offer\n<@{sender_id}> gives **1 × {give}**\n<@{target_id}> gives **1 × {want}**"),
+            text(f"{self.title}\n<@{sender.id}> wants to trade with <@{target.id}>"),
+            picture(),
             discord.ui.ActionRow(self.button("Accept", self.accept, discord.ButtonStyle.success),
-                                 self.button("Decline", self.decline, discord.ButtonStyle.danger))))
+                                 self.button("Decline", self.decline, discord.ButtonStyle.danger)),
+            text(f"-# Only <@{target.id}> can answer. Expires <t:{ends}:R>."),
+            accent_colour=discord.Colour.gold()))
+
+    async def file(self, colour=GOLD, stamp_text=None):
+        return await deal_file(*self.sides, colour, stamp_text)
+
+    async def closed(self, body, colour, stamp_text):
+        """The finished card and its stamped picture, ready for an edit."""
+        view = card(text(f"{self.title}\n{body}"), picture(),
+                    color=discord.Colour.from_rgb(*colour))
+        return {"view": view, "attachments": [await self.file(colour, stamp_text)]}
+
+    async def interaction_check(self, interaction):
+        if not await allowed(interaction):
+            return False
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                f"Only <@{self.user_id}> can answer this trade.", ephemeral=True)
+            return False
+        return True
 
     async def accept(self, interaction):
         if self.done:
@@ -1873,19 +1984,29 @@ class TradeOffer(OwnedView):
                   "limit": f"One of you used all {TRADES_PER_DAY} trades today.",
                   "gone": "One of the items is no longer available.",
                   "blocked": "The sender is blacklisted."}[status]
-        await interaction.edit_original_response(view=notice("Trade", result))
+        look = (GREEN, "TRADED") if status == "ok" else (RED, "FAILED")
+        try:
+            await interaction.edit_original_response(**await self.closed(result, *look))
+        except Exception as error:  # the trade is settled, the picture is optional
+            print("Trade picture failed:", error)
+            await interaction.edit_original_response(view=notice("Trade", result), attachments=[])
         if status == "ok":
             await log_transfer(interaction.guild, "Trade", result)
 
     async def decline(self, interaction):
+        if self.done:
+            return
         self.done = True
         self.stop()
-        await interaction.response.edit_message(view=notice("Trade", "Offer declined."))
+        await interaction.response.defer()
+        await interaction.edit_original_response(
+            **await self.closed("Offer declined. No items moved.", RED, "DECLINED"))
 
     async def on_timeout(self):
         if self.message and not self.done:
+            self.done = True
             try:
-                await self.message.edit(view=notice("Trade", "Offer expired."))
+                await self.message.edit(**await self.closed("Offer expired. No items moved.", GREY, "EXPIRED"))
             except discord.HTTPException:
                 pass
 
