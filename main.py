@@ -7,12 +7,10 @@ import random
 import re
 import time
 import uuid
-from collections import deque
 from datetime import datetime, timedelta, timezone
 from datetime import time as clock
 from pathlib import Path
 
-import aiohttp
 import discord
 import psutil
 from discord import app_commands
@@ -33,12 +31,12 @@ settings = None
 counters = None
 autopay = None
 tickets = None
-database = blacklist = daily = shop_orders = None
+database = blacklist = daily = None
 STARTED = time.time()
 
 
 async def connect(uri):
-    global balances, logs, purchases, panels, stock, settings, counters, autopay, tickets, database, blacklist, daily, shop_orders
+    global balances, logs, purchases, panels, stock, settings, counters, autopay, tickets, database, blacklist, daily
     client = AsyncMongoClient(uri)
     await client.admin.command("ping")
     database = client["merchant"]
@@ -53,7 +51,6 @@ async def connect(uri):
     tickets = database["tickets"]
     blacklist = database["blacklist"]
     daily = database["daily"]  # gifts and trades used per person per day
-    shop_orders = database["shop_orders"]  # shop API charges not yet delivered
     await blacklist.create_index([("guildId", 1), ("userId", 1)], unique=True)
     await daily.create_index([("guildId", 1), ("userId", 1), ("day", 1)], unique=True)
     # a trade cut off by a restart must not leave items locked
@@ -111,11 +108,7 @@ def today():
 async def get_wallet(guild_id, user_id):
     row = await balances.find_one({"guildId": str(guild_id), "userId": str(user_id)}) or {}
     sent = row.get("dailySent", 0) if row.get("dailyDate") == today() else 0
-    infinite = row.get("infinite", False)
-    rc = row.get("rc", 0)
-    if use_api():
-        rc = 0 if infinite else await api_balance(user_id)
-    return rc, sent, infinite
+    return row.get("rc", 0), sent, row.get("infinite", False)
 
 
 # Moves RC between two people. Returns the sender's new balance ("∞" if infinite),
@@ -165,136 +158,6 @@ async def transfer_rc(guild_id, from_id, to_id, amount, limit):
     await write_log(sender, -amount, row["rc"], from_id)
     await write_log(receiver, amount, received["rc"], from_id)
     return row["rc"]
-
-
-# ==================== shop API (RC is held by the crusher bot)
-class ShopError(Exception):
-    pass
-
-
-def env_first(*names):
-    return next((os.getenv(n, "").strip() for n in names if os.getenv(n, "").strip()), "")
-
-
-def shop_url():
-    url = env_first("SHOP_API_URL", "SHOP_URL", "BASE_URL").rstrip("/")
-    return url.removesuffix("/api/shop")
-
-
-def shop_token():
-    return env_first("SHOP_API_TOKEN", "API_TOKEN", "SHOP_API_KEY", "API_KEY").removeprefix("Bearer ").strip()
-
-
-def use_api():
-    return bool(shop_url() and shop_token())
-
-
-API_PER_MINUTE = 100  # the API allows 120
-api_calls = deque()
-api_session = None
-blocked_until = 0.0
-
-
-async def api_wait():
-    """Stays under the rate limit and obeys Retry-After."""
-    while True:
-        now = time.monotonic()
-        while api_calls and now - api_calls[0] >= 60:
-            api_calls.popleft()
-        delay = blocked_until - now
-        if len(api_calls) >= API_PER_MINUTE:
-            delay = max(delay, 60 - (now - api_calls[0]))
-        if delay <= 0:
-            api_calls.append(now)
-            return
-        await asyncio.sleep(delay)
-
-
-async def api_request(method, path, body=None):
-    """Returns (status, json). Retries are safe: a repeated orderId is not charged twice."""
-    global api_session, blocked_until
-    if api_session is None or api_session.closed:
-        # long timeout: a sleeping Render service can take about a minute to wake
-        api_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=70))
-    headers = {"Authorization": f"Bearer {shop_token()}"}
-    problem_text = "no answer"
-    for attempt in range(3):
-        await api_wait()
-        try:
-            async with api_session.request(method, shop_url() + path, json=body, headers=headers) as response:
-                if response.status == 429:
-                    try:
-                        pause = float(response.headers.get("Retry-After", 5))
-                    except ValueError:
-                        pause = 5
-                    blocked_until = time.monotonic() + pause
-                    problem_text = "rate limited"
-                    continue
-                if response.status >= 500:
-                    problem_text = f"server error {response.status}"
-                else:
-                    return response.status, await response.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
-            problem_text = type(error).__name__
-        await asyncio.sleep(2 * (attempt + 1))
-    raise ShopError(f"Shop API {path}: {problem_text}")
-
-
-async def api_balance(user_id):
-    status, data = await api_request("GET", f"/api/shop/balance/{user_id}")
-    if status != 200 or not data.get("ok"):
-        raise ShopError(f"Balance failed: {status} {data}")
-    return data["balance"]
-
-
-async def api_change(kind, user_id, amount, order, reason):
-    """kind is "purchase" or "refund". Returns (True, balance) or (False, balance) if too poor."""
-    status, data = await api_request("POST", f"/api/shop/{kind}", {
-        "userId": str(user_id), "amount": int(amount), "orderId": order, "reason": reason[:100]})
-    if status == 200 and data.get("ok"):
-        return True, data.get("balanceAfter")
-    if status == 409 and data.get("code") == "INSUFFICIENT":
-        return False, data.get("balanceAfter")
-    raise ShopError(f"{kind} failed: {status} {data}")
-
-
-async def undo_order(pending):
-    """Returns the RC for a charge that was never delivered."""
-    order, user_id, amount = pending["_id"], pending["userId"], pending["amount"]
-    if not await purchases.find_one({"order": order}):
-        # We may not know whether the charge went through. Sending it again with the
-        # same orderId makes sure it did exactly once, so the refund is always right.
-        charged, _ = await api_change("purchase", user_id, amount, order, "Confirm failed order")
-        if charged:
-            await api_change("refund", user_id, amount, order, "Order failed")
-    await shop_orders.delete_one({"_id": order})
-
-
-@tasks.loop(minutes=2)
-async def settle_orders():
-    old = datetime.now(timezone.utc) - timedelta(minutes=10)  # never touch one in progress
-    async for pending in shop_orders.find({"at": {"$lt": old}}):
-        try:
-            await undo_order(pending)
-        except Exception as error:
-            print(f"Order {pending['_id']} still needs a refund:", error)
-
-
-COOLDOWN_SECONDS = 4
-last_used = {}
-
-
-def cooldown(user_id):
-    """Seconds this person still has to wait, or 0 (which starts a new cooldown)."""
-    now = time.monotonic()
-    left = last_used.get(user_id, 0) + COOLDOWN_SECONDS - now
-    if left > 0:
-        return int(left) + 1
-    last_used[user_id] = now
-    return 0
-
-
-NOT_WITH_API = "❌ RC is managed by the crusher bot now, so this command is turned off here."
 
 
 # ==================== shop: settings and text commands
@@ -1117,8 +980,6 @@ async def start_transfer(client, message, target_id, amount):
     async def say(content):
         await message.reply(content, mention_author=False)
 
-    if use_api():
-        return await say(NOT_WITH_API)
     if target_id == message.author.id and not is_owner(message.author.id):
         return await say("❌ You can't give RC to yourself.")
     target = discord.utils.get(message.mentions, id=target_id)
@@ -1493,11 +1354,6 @@ class Merchant(discord.Client):
         await self.load_emojis()
         self.add_dynamic_items(StoreBuy, StoreAutopay, StorePolicy, TicketDelete)  # panel buttons keep working after a restart
         rotate_store.start()
-        if use_api():
-            settle_orders.start()
-            print("RC source: shop API at", shop_url())
-        else:
-            print("RC source: local database (set SHOP_API_URL and SHOP_API_TOKEN to use the API)")
         midnight_restock.start()
         await self.tree.sync()
 
@@ -1584,8 +1440,6 @@ class Merchant(discord.Client):
             await message.reply(view=card(text(GUIDE)), mention_author=False)
             return
         action, target_id, amount = command
-        if action == "balance" and cooldown(message.author.id):
-            return
 
         try:
             if action == "give":
@@ -1622,10 +1476,6 @@ client = Merchant()
 @client.tree.command(name="balance", description="Check your Raid Coin balance")
 @app_commands.guild_only()
 async def balance(interaction: discord.Interaction, user: discord.User = None):
-    wait = cooldown(interaction.user.id)
-    if wait:
-        await interaction.response.send_message(f"Slow down. Try again in {wait}s.", ephemeral=True)
-        return
     await interaction.response.defer()
     target = user or interaction.user
     name = discord.utils.escape_markdown(target.display_name)
@@ -1639,9 +1489,6 @@ async def set_rc(interaction: discord.Interaction, user: discord.User,
                  amount: app_commands.Range[int, 0, 1_000_000_000]):
     if not is_owner(interaction.user.id):
         await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
-        return
-    if use_api():
-        await interaction.response.send_message(NOT_WITH_API, ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)  # only you can see the reply
     await interaction.followup.send(
@@ -2009,10 +1856,6 @@ class QuantityModal(discord.ui.Modal):
         return await allowed(interaction)
 
     async def on_submit(self, interaction):
-        wait = cooldown(interaction.user.id)
-        if wait:
-            await interaction.response.send_message(f"Slow down. Try again in {wait}s.", ephemeral=True)
-            return
         await interaction.response.defer(ephemeral=True, thinking=True)
         await offer(interaction, self.index, self.period, self.quantity.value.strip())
 
@@ -2071,34 +1914,6 @@ async def purchase(guild_id, user_id, index, quantity, period, price):
 
     row, paid, order = None, 0, uuid.uuid4().hex
     at = datetime.now(timezone.utc)
-    if use_api() and not (await balances.find_one(key) or {}).get("infinite"):
-        pending = {"_id": order, "userId": str(user_id), "amount": total, "at": at}
-        try:
-            await shop_orders.insert_one(pending)
-            charged, balance_after = await api_change(
-                "purchase", user_id, total, order, f"{quantity} x {name}")
-            if not charged:
-                await shop_orders.delete_one({"_id": order})
-                await stock.update_one(item, {"$inc": {"left": quantity}})
-                return "poor", None
-            await purchases.insert_many([
-                {**key, "item": name, "price": price, "order": order, "redeemed": False, "at": at}
-                for _ in range(quantity)])
-        except Exception:
-            await stock.update_one(item, {"$inc": {"left": quantity}})
-            try:
-                await purchases.delete_many({"order": order})
-                await undo_order(pending)
-            except Exception as error:  # settle_orders tries again later
-                print(f"Order {order} still needs a refund:", error)
-            raise
-        try:
-            await shop_orders.delete_one({"_id": order})
-        except Exception as error:  # settle_orders sees the items and just removes it
-            print("Couldn't clear the order:", error)
-        await write_log({**key, "item": name, "quantity": quantity}, -total, balance_after, user_id)
-        return "ok", {"item": name, "quantity": quantity, "price": price, "paid": total, "sale": sale,
-                      "balance": balance_after, "left": after["left"], "order": order, "at": at}
     try:
         row = await balances.find_one_and_update(
             {**key, "$or": [{"infinite": True}, {"rc": {"$gte": total}}]},
@@ -2360,7 +2175,6 @@ class RedeemConfirm(GuardedView):
 
 # ==================== autopay
 autopay_lock = asyncio.Lock()  # so one autopay can never buy twice
-autopay_checked = {}
 
 
 async def buy_waiting(guild_id, user_id=None):
@@ -2378,18 +2192,8 @@ async def buy_waiting(guild_id, user_id=None):
         period, price = store_period(guild_id), price_of(order["item"], is_sale(guild_id))
         if price > order["maxPrice"]:
             continue
-        if (await get_stock(guild_id, period))[index] < 1:
-            continue
-        if use_api() and not user_id:  # the background loop asks the API every 5 minutes
-            if time.monotonic() - autopay_checked.get(order["_id"], -300) < 300:
-                continue
-            autopay_checked[order["_id"]] = time.monotonic()
-        try:
-            rc, _, infinite = await get_wallet(guild_id, buyer)
-        except ShopError as error:
-            print("Autopay balance check failed:", error)
-            continue
-        if not infinite and rc < price:
+        rc, _, infinite = await get_wallet(guild_id, buyer)
+        if (not infinite and rc < price) or (await get_stock(guild_id, period))[index] < 1:
             continue
         try:
             member = guild.get_member(buyer) or await guild.fetch_member(buyer)
@@ -3489,9 +3293,6 @@ async def use_backup(interaction: discord.Interaction, user: discord.User):
 async def reset_rc_command(interaction: discord.Interaction, user: discord.User = None, everyone: bool = False):
     if not is_owner(interaction.user.id):
         await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
-        return
-    if use_api():
-        await interaction.response.send_message(NOT_WITH_API, ephemeral=True)
         return
     if (user is None) != everyone:  # exactly one of the two
         await interaction.response.send_message("Pick a user, or set everyone to True (not both).", ephemeral=True)
