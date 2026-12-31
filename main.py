@@ -1220,49 +1220,102 @@ async def extra_backups(guild_id, user_id):
     return row.get("extraBackups", 0)
 
 
+# The inventory picture, in the same parchment style as the store
+def item_art(name):
+    """Cuts an item's picture out of its store panel. None if it has none."""
+    index = next((i for i, item in enumerate(ITEMS) if item[0] == name), None)
+    for pairs, box in ((LEFT, (56, 156, 434, 526)), (RIGHT, (1166, 156, 1544, 526))):
+        for item, panel in pairs:
+            if item == index:
+                with Image.open(Path(__file__).with_name(f"panel_{panel}.png")) as image:
+                    return image.convert("RGB").crop(box)
+    return None
+
+
+def draw_inventory(owned, names, selected):
+    cream, paper, red = (225, 201, 152), (245, 228, 190), (139, 44, 30)
+    brown, edge = (56, 36, 18), (122, 83, 46)
+    image = Image.new("RGB", (1000, 724), cream)
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((14, 14, 986, 710), 28, outline=edge, width=4)
+    fit_text(draw, (500, 66), "YOUR SATCHEL", 48, 900, red)
+    fit_text(draw, (500, 112), "Spoils of every raid", 22, 900, edge, "font_bold.ttf")
+
+    if not names:
+        draw.rounded_rectangle((40, 150, 960, 682), 24, fill=paper, outline=edge, width=4)
+        fit_text(draw, (500, 390), "Nothing here yet", 48, 800, brown)
+        fit_text(draw, (500, 450), "Buy something from the store.", 28, 800, edge, "font_bold.ttf")
+    else:
+        # the chosen item, large
+        draw.rounded_rectangle((40, 150, 430, 682), 24, fill=paper, outline=edge, width=4)
+        art = item_art(selected)
+        if art:
+            image.paste(art.resize((350, 343), Image.LANCZOS), (60, 170))
+        about = next((item[2] for item in ITEMS if item[0] == selected), "No longer sold.")
+        fit_text(draw, (235, 552), selected, 40, 350, brown)
+        small = ImageFont.truetype(str(Path(__file__).with_name("font_bold.ttf")), 19)
+        lines = [""]
+        for word in about.split():  # wrap onto a second line when needed
+            joined = f"{lines[-1]} {word}".strip()
+            if lines[-1] and draw.textlength(joined, font=small) > 340:
+                lines.append(word)
+            else:
+                lines[-1] = joined
+        for n, words in enumerate(lines[:2]):
+            draw.text((235, 590 + n * 24), words, font=small, fill=edge, anchor="mm")
+        draw.line((110, 634, 360, 634), fill=edge, width=2)
+        fit_text(draw, (235, 660), f"\u00d7 {owned[selected]} owned", 32, 350, red)
+
+        # four rows, always including the chosen one
+        start = names.index(selected) // 4 * 4
+        for row, name in enumerate(names[start:start + 4]):
+            y = 150 + row * 136
+            chosen = name == selected
+            draw.rounded_rectangle((454, y, 960, y + 124), 18, fill=paper,
+                                   outline=red if chosen else edge, width=5 if chosen else 2)
+            fit_text(draw, (484, y + 44), name, 32, 360, brown, anchor="lm")
+            how = "Delivered instantly" if name in DIRECT_ITEMS else "Opens a ticket"
+            fit_text(draw, (484, y + 90), how, 20, 360, edge, "font_bold.ttf", "lm")
+            draw.ellipse((862, y + 24, 938, y + 100), fill=paper, outline=red, width=4)
+            fit_text(draw, (900, y + 62), f"\u00d7{owned[name]}", 28, 64, red)
+
+    output = io.BytesIO()
+    image.save(output, "PNG")
+    return output.getvalue()
+
+
 class InventoryView(GuardedView):
-    """Your own items (use, gift or trade), and your autopays."""
+    """Your satchel: pick an item, then use, gift or trade it."""
 
-    PER_PAGE = 5  # Discord limits how many buttons one card can hold
-
-    def __init__(self, user_id, owned, waiting, backups, page=0):
+    def __init__(self, user_id, owned, waiting, backups, selected=None):
         super().__init__(timeout=180)
-        self.user_id = user_id
-        self.data = (owned, waiting, backups)
-        intro = "Use, gift or trade your items." if owned else "Nothing here yet. Buy something from the store."
-        if backups:
-            intro += f"\n**Extra backup requests ready:** {backups}"
-        parts = [text(f"## {INVENTORY_EMOJI} Your Inventory\n-# {intro}")]
+        self.user_id, self.owned, self.waiting, self.backups = user_id, owned, waiting, backups
+        self.names = sorted(owned, key=lambda n: (n not in DIRECT_ITEMS, n))
+        self.selected = selected if selected in owned else next(iter(self.names), None)
 
-        if owned:
-            parts.append(line())
-        known = [name for name, _, _ in ITEMS]
-        names = sorted(owned, key=lambda n: (n not in DIRECT_ITEMS, n))
-        pages = max(1, -(-len(names) // self.PER_PAGE))
-        page = min(page, pages - 1)
-        for name in names[page * self.PER_PAGE:(page + 1) * self.PER_PAGE]:
+        parts = [discord.ui.MediaGallery(discord.MediaGalleryItem("attachment://satchel.png"))]
+        if backups:
+            parts.append(text(f"**Extra backup requests ready:** {backups}"))
+
+        name = self.selected
+        if name:
+            self.choice = discord.ui.Select(placeholder="Choose an item", options=[
+                discord.SelectOption(label=n, description=f"You own {owned[n]}", default=n == name)
+                for n in self.names[:25]])
+            self.choice.callback = self.choose
             direct = name in DIRECT_ITEMS
             use = discord.ui.Button(
                 label="Redeem" if direct else "Open Ticket",
                 style=discord.ButtonStyle.success if direct else discord.ButtonStyle.primary,
-                disabled=name not in known)
+                disabled=name not in [item[0] for item in ITEMS])
             use.callback = self.picker(name)
             buttons = [use]
             if name not in NO_TRANSFER:
-                for label, view in (("Gift", GiftView), ("Trade", TradeView)):
-                    button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary,
-                                               emoji=GIFT_EMOJI if view is GiftView else "🔁")
+                for label, view, icon in (("Gift", GiftView, GIFT_EMOJI), ("Trade", TradeView, "🔁")):
+                    button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, emoji=icon)
                     button.callback = self.opener(view, name)
                     buttons.append(button)
-            parts += [text(f"**{name}**  `× {owned[name]}`"), discord.ui.ActionRow(*buttons), line()]
-
-        if pages > 1:
-            turns = []
-            for label, target in (("Previous", page - 1), ("Next", page + 1)):
-                button = discord.ui.Button(label=label, disabled=not 0 <= target < pages)
-                button.callback = self.turn(target)
-                turns.append(button)
-            parts.append(discord.ui.ActionRow(*turns))
+            parts += [line(), discord.ui.ActionRow(self.choice), discord.ui.ActionRow(*buttons)]
 
         if waiting:
             lines = "\n".join(f"**{ITEMS[i][0]}** · `{ITEMS[i][1]} RC`" for i in waiting)
@@ -1270,26 +1323,34 @@ class InventoryView(GuardedView):
                 placeholder="Turn off an autopay...",
                 options=[discord.SelectOption(label=ITEMS[i][0], value=str(i)) for i in waiting])
             self.menu.callback = self.stop_autopay
-            parts += [text(f"**⏳ Waiting for autopay**\n{lines}"),
+            parts += [line(), text(f"**⏳ Waiting for autopay**\n{lines}"),
                       discord.ui.ActionRow(self.menu)]
-        if isinstance(parts[-1], discord.ui.Separator):
-            parts.pop()
-        self.add_item(luxe(*parts))
+        self.add_item(luxe(*parts, colour=discord.Colour.from_rgb(139, 44, 30)))
+
+    async def file(self):
+        data = await asyncio.to_thread(draw_inventory, self.owned, self.names, self.selected)
+        return discord.File(io.BytesIO(data), filename="satchel.png")
+
+    async def choose(self, interaction):
+        picked = self.choice.values[0]
+        await interaction.response.defer()
+        owned = await get_inventory(interaction.guild_id, self.user_id)  # may have changed
+        view = InventoryView(self.user_id, owned, self.waiting, self.backups, picked)
+        self.stop()
+        await interaction.edit_original_response(view=view, attachments=[await view.file()])
 
     def opener(self, view, name):
         async def open_view(interaction):
-            if view is GiftView:
-                await interaction.response.send_message(
-                    view=GiftView(self.user_id, name, self.data[0][name]),
-                    file=gift_box_file(), ephemeral=True)
-            else:
+            if view is not GiftView:
                 await interaction.response.send_message(view=view(self.user_id, name), ephemeral=True)
+                return
+            owned = await get_inventory(interaction.guild_id, self.user_id)
+            if name not in owned:
+                await interaction.response.send_message(f"You have no **{name}** left.", ephemeral=True)
+                return
+            await interaction.response.send_message(
+                view=GiftView(self.user_id, name, owned[name]), file=gift_box_file(), ephemeral=True)
         return open_view
-
-    def turn(self, page):
-        async def go(interaction):
-            await interaction.response.edit_message(view=InventoryView(self.user_id, *self.data, page=page))
-        return go
 
     async def interaction_check(self, interaction):
         return await allowed(interaction) and interaction.user.id == self.user_id
@@ -1662,7 +1723,7 @@ async def inventory(interaction: discord.Interaction):
     query = {"guildId": str(guild_id), "userId": str(user_id)}
     waiting = [row["item"] async for row in autopay.find(query)]
     view = InventoryView(user_id, owned, waiting, await extra_backups(guild_id, user_id))
-    await interaction.followup.send(view=view, ephemeral=True)
+    await interaction.followup.send(view=view, file=await view.file(), ephemeral=True)
 
 
 # ==================== pictures for gifting and trading
@@ -1675,7 +1736,7 @@ def plain_name(user):
     return user.display_name if user.display_name.isascii() else user.name
 
 
-def fit_text(draw, xy, words, size, width, colour, font="font_extrabold.ttf"):
+def fit_text(draw, xy, words, size, width, colour, font="font_extrabold.ttf", anchor="mm"):
     path = str(Path(__file__).with_name(font))
     face = ImageFont.truetype(path, size)
     while draw.textlength(words, font=face) > width and size > 18:
@@ -1683,7 +1744,7 @@ def fit_text(draw, xy, words, size, width, colour, font="font_extrabold.ttf"):
         face = ImageFont.truetype(path, size)
     while draw.textlength(words, font=face) > width:
         words = words[:-4] + "..."
-    draw.text(xy, words, font=face, fill=colour, anchor="mm")
+    draw.text(xy, words, font=face, fill=colour, anchor=anchor)
 
 
 def draw_deal(left, right, colour=GOLD, stamp_text=None, one_way=False, count=1):
