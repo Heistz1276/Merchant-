@@ -114,19 +114,20 @@ async def get_wallet(guild_id, user_id):
 # Moves RC between two people. Returns the sender's new balance ("∞" if infinite),
 # or None if they don't have enough or would pass the daily limit.
 async def transfer_rc(guild_id, from_id, to_id, amount, limit):
-    if amount <= 0 or from_id == to_id:
+    if amount <= 0 or (from_id == to_id and not is_owner(from_id)):
         return None
     day = today()
     sender = {"guildId": str(guild_id), "userId": str(from_id)}
     receiver = {"guildId": str(guild_id), "userId": str(to_id)}
 
-    # Infinite RC: nothing is taken and there's no daily limit
-    if (await get_wallet(guild_id, from_id))[2]:
+    # Owners and infinite RC: nothing is taken and there's no daily limit
+    infinite = (await get_wallet(guild_id, from_id))[2]
+    if infinite or is_owner(from_id):
         received = await balances.find_one_and_update(
             receiver, {"$inc": {"rc": amount}}, upsert=True,
             return_document=ReturnDocument.AFTER)
         await write_log(receiver, amount, received["rc"], from_id)
-        return "∞"
+        return "∞" if infinite else (await get_wallet(guild_id, from_id))[0]
     if amount > limit:
         return None
 
@@ -429,15 +430,22 @@ class GuardedTree(app_commands.CommandTree):
         return await allowed(interaction)
 
 
+BIG_CARD_SECONDS = 5  # the "Richie Rich" and expired cards delete themselves
+
+
+def richie(trying, balance):
+    return notice(
+        f"{MONEY_EMOJI} Look At Richie Rich Over Here",
+        f"You're trying to {trying}, but you only have `{balance} RC` in your wallet. "
+        "Go **help** some **raids** first!\n-# Your pockets are looking dangerously empty.")
+
+
 # Returns the card explaining why this can't be sent, or None if it can
 def problem(balance, sent, infinite, amount):
     if infinite:
         return None
     if balance < amount:
-        return notice(
-            f"{MONEY_EMOJI} Look At Richie Rich Over Here",
-            f"You're trying to give `{amount} RC`, but you only have `{balance} RC` in your wallet. "
-            "Go **help** some **raids** first!\n-# Your pockets are looking dangerously empty.")
+        return richie(f"give `{amount} RC`", balance)
     if sent + amount > DAILY_LIMIT:
         return notice(
             "⛔ Daily Limit Reached",
@@ -457,8 +465,9 @@ class ConfirmView(GuardedView):
         percent = total * 100 // DAILY_LIMIT
         bar = ("█" * (percent // 10)).ljust(10, "░")
 
-        after = "∞" if infinite else balance - amount
-        daily = "No limit" if infinite else f"`{total} / {DAILY_LIMIT} RC` {bar} {percent}%"
+        owner = is_owner(sender.id)  # owners give without spending
+        after = "∞" if infinite else balance if owner else balance - amount
+        daily = "No limit" if infinite or owner else f"`{total} / {DAILY_LIMIT} RC` {bar} {percent}%"
 
         confirm = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success)
         cancel = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
@@ -512,7 +521,9 @@ class ConfirmView(GuardedView):
                     f"{self.sender.mention} gave **{self.amount} RC** {emoji()} to {self.target.mention}.\n\n"
                     f"{self.sender.mention} now has `{new_balance} RC`.\n-# Transfers are final.",
                     discord.Colour.green())
-            await interaction.edit_original_response(view=result)
+            shown = await interaction.edit_original_response(view=result)
+            if new_balance is None:
+                await shown.delete(delay=BIG_CARD_SECONDS)
         except Exception as error:
             print("Transfer failed:", error)
             await interaction.followup.send(TRANSFER_ERROR, ephemeral=True)
@@ -530,7 +541,8 @@ class ConfirmView(GuardedView):
         if not self.finish() or not self.message:
             return
         try:
-            await self.message.edit(view=notice("⏱️ Transfer Expired", "No RC was moved."))
+            await self.message.edit(view=notice("⏱️ Transfer Expired", "No RC was moved."),
+                                    delete_after=BIG_CARD_SECONDS)
         except discord.HTTPException as error:
             print("Couldn't expire the card:", error)
 
@@ -539,7 +551,7 @@ async def start_transfer(client, message, target_id, amount):
     async def say(content):
         await message.reply(content, mention_author=False)
 
-    if target_id == message.author.id:
+    if target_id == message.author.id and not is_owner(message.author.id):
         return await say("❌ You can't give RC to yourself.")
     target = discord.utils.get(message.mentions, id=target_id)
     if target is None:
@@ -551,9 +563,9 @@ async def start_transfer(client, message, target_id, amount):
         return await say("❌ You can't give RC to a bot.")
 
     balance, sent, infinite = await get_wallet(message.guild.id, message.author.id)
-    refusal = problem(balance, sent, infinite, amount)
+    refusal = problem(balance, sent, infinite or is_owner(message.author.id), amount)
     if refusal:
-        await message.reply(view=refusal, mention_author=False)
+        await message.reply(view=refusal, mention_author=False, delete_after=BIG_CARD_SECONDS)
         return
 
     view = ConfirmView(message.guild.id, message.author, target, amount, balance, sent, infinite)
@@ -901,8 +913,8 @@ class Merchant(discord.Client):
             "TICK_EMOJI": ("blue_tick", "blue_tick.gif"),
             "INVENTORY_EMOJI": ("inventory_box", "inventory_emoji.png"),
             "GIFT_EMOJI": ("gift_box", "gift_emoji.png"),
-            "TRADE_EMOJI": ("trade_board", "trade_emoji.png"),
-            "POLICY_EMOJI": ("policy_arrows", "policy_emoji.png"),
+            "TRADE_EMOJI": ("policy_arrows", "policy_emoji.png"),  # swapped on purpose
+            "POLICY_EMOJI": ("trade_board", "trade_emoji.png"),
         }
         try:
             existing = await self.fetch_application_emojis()
@@ -1299,7 +1311,7 @@ async def store_panel(guild_id, period, sale):
 panel_lock = asyncio.Lock()  # one update at a time, so old stock never overwrites new
 
 
-async def refresh_panels(guild_id=None):
+async def refresh_panels(guild_id=None, skip_channel=None):
     """Redraws panels: one server's after a purchase, or any from an older week."""
     async with panel_lock:
         async for panel in panels.find({}):
@@ -1310,6 +1322,8 @@ async def refresh_panels(guild_id=None):
                     server = str(channel.guild.id)
                     await panels.update_one({"_id": panel["_id"]}, {"$set": {"guildId": server}})
                 if guild_id and server != str(guild_id):
+                    continue
+                if panel["channelId"] == skip_channel:
                     continue
                 period, sale = store_period(server), is_sale(server)
                 if not guild_id and (panel.get("period"), panel.get("sale"), panel.get("layout")) == (
@@ -1382,15 +1396,18 @@ async def offer(interaction, index, period, typed):
     left = (await get_stock(interaction.guild_id, period))[index]
     rc, _, infinite = await get_wallet(interaction.guild_id, interaction.user.id)
     total = price * quantity
+    poor = False
     if left < 1:
         view = sold_out(name, period)
     elif quantity > left:
         view = notice("Not Enough Stock", f"Only `{left}` of **{name}** left.")
     elif not infinite and rc < total:
-        view = notice("Not Enough RC", f"{quantity} × **{name}** costs `{total} RC`. You have `{rc} RC`.")
+        view, poor = richie(f"buy {quantity} × **{name}** for `{total} RC`", rc), True
     else:
         view = BuyConfirm(interaction.user.id, index, period, quantity, "∞" if infinite else rc, left, price)
-    await interaction.followup.send(view=view, ephemeral=True)
+    shown = await interaction.followup.send(view=view, ephemeral=True, wait=True)
+    if poor:
+        await shown.delete(delay=BIG_CARD_SECONDS)
 
 
 async def purchase(guild_id, user_id, index, quantity, period, price):
@@ -1721,7 +1738,7 @@ async def buy_waiting(guild_id, user_id=None):
         except discord.HTTPException:
             pass  # their DMs are closed
     if bought:
-        await refresh_panels(guild_id)
+        await reset_store(guild)
 
 
 async def run_autopay(guild_id, user_id=None):
@@ -1845,11 +1862,16 @@ class BuyConfirm(GuardedView):
             print("Purchase failed:", error)
             await interaction.edit_original_response(view=notice("Purchase Failed", "Check your balance and try again."))
             return
+        if status == "poor":
+            rc, _, _ = await get_wallet(interaction.guild_id, self.user_id)
+            shown = await interaction.edit_original_response(view=richie(
+                f"buy {self.quantity} × **{name}** for `{self.price * self.quantity} RC`", rc))
+            await shown.delete(delay=BIG_CARD_SECONDS)
+            return
         if status != "ok":
             reason = {"expired": "The shop reset. No RC was taken.",
                       "price": "The price changed. No RC was taken, press Buy again.",
-                      "stock": f"Not enough **{name}** left. No RC was taken.",
-                      "poor": "You don't have enough RC."}[status]
+                      "stock": f"Not enough **{name}** left. No RC was taken."}[status]
             await interaction.edit_original_response(view=notice("Purchase Failed", reason))
             return
         await interaction.edit_original_response(view=notice(
@@ -1858,7 +1880,7 @@ class BuyConfirm(GuardedView):
             f"**Balance left:** `{receipt['balance']} RC`"))
         await log_purchase(interaction.guild, interaction.user, receipt)
         try:
-            await refresh_panels(interaction.guild_id)  # show the new quantity
+            await reset_store(interaction.guild)  # show the new quantity
         except Exception as error:
             print("Couldn't refresh the store:", error)
 
@@ -1947,6 +1969,12 @@ async def post_panel(guild, force=False):
                     pass
     except Exception as error:
         print(f"Couldn't post the store in {guild.name}:", error)
+
+
+async def reset_store(guild):
+    """After a purchase: a fresh panel in the store channel, and updated /paste copies."""
+    await post_panel(guild, force=True)
+    await refresh_panels(guild.id, skip_channel=(await store_channel(guild)).id)
 
 
 @tasks.loop(seconds=60)
