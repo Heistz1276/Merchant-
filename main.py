@@ -535,7 +535,7 @@ class ConfirmView(GuardedView):
         if not self.finish():
             return
         await interaction.response.edit_message(
-            view=notice("✖️ Transfer Cancelled", "No RC was moved."))
+            view=notice("✖️ Transfer Cancelled", "No RC was moved."), delete_after=BIG_CARD_SECONDS)
 
     async def on_timeout(self):
         if not self.finish() or not self.message:
@@ -2492,10 +2492,11 @@ class TradeOffer(OwnedView):
                   "blocked": "The sender is blacklisted."}[status]
         look = (GREEN, "TRADED") if status == "ok" else (RED, "FAILED")
         try:
-            await interaction.edit_original_response(**await self.closed(result, *look))
+            shown = await interaction.edit_original_response(**await self.closed(result, *look))
         except Exception as error:  # the trade is settled, the picture is optional
             print("Trade picture failed:", error)
-            await interaction.edit_original_response(view=notice("Trade", result), attachments=[])
+            shown = await interaction.edit_original_response(view=notice("Trade", result), attachments=[])
+        await shown.delete(delay=BIG_CARD_SECONDS)
         if status == "ok":
             await log_transfer(interaction.guild, "Trade", result)
 
@@ -2505,8 +2506,9 @@ class TradeOffer(OwnedView):
         self.done = True
         self.stop()
         await interaction.response.defer()
-        await interaction.edit_original_response(
+        shown = await interaction.edit_original_response(
             **await self.closed("Offer declined. No items moved.", RED, "DECLINED"))
+        await shown.delete(delay=BIG_CARD_SECONDS)
 
     async def on_timeout(self):
         if self.message and not self.done:
