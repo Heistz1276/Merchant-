@@ -174,6 +174,7 @@ RC_EMOJI = "🪙"
 MONEY_EMOJI = "💸"
 TICK_EMOJI = "✅"
 INVENTORY_EMOJI = "📦"
+GIFT_EMOJI = "🎁"
 
 
 def emoji():
@@ -743,6 +744,7 @@ class Merchant(discord.Client):
             "MONEY_EMOJI": ("money_wings", "money_wings.gif"),
             "TICK_EMOJI": ("blue_tick", "blue_tick.gif"),
             "INVENTORY_EMOJI": ("inventory_box", "inventory_emoji.png"),
+            "GIFT_EMOJI": ("gift_box", "gift_emoji.png"),
         }
         try:
             existing = await self.fetch_application_emojis()
@@ -970,10 +972,10 @@ def draw_price(draw, folder, x, y, old, new, size):
     draw.text((start + old_width + gap, y), new_text, font=big, fill=(139, 44, 30), anchor="lm")
 
 
-def draw_panel(period, amounts, sale=False):
+def draw_panel(period, amounts, sale=False, shift=0):
     """Builds this week's matchup and writes the quantities. Returns PNG bytes."""
     folder = Path(__file__).parent
-    (left_item, left_panel), (right_item, right_panel) = matchup(period)
+    (left_item, left_panel), (right_item, right_panel) = matchup(period + shift)
     image = Image.open(folder / f"panel_{left_panel}.png").convert("RGB")
     other = Image.open(folder / f"panel_{right_panel}.png").convert("RGB")
     half = image.width // 2
@@ -1007,9 +1009,16 @@ def draw_panel(period, amounts, sale=False):
     return buffer
 
 
+async def duo_shift(guild_id):
+    """How many duos /restock has skipped ahead in this server."""
+    row = await counters.find_one({"_id": f"{guild_id}:shift"})
+    return row["value"] if row else 0
+
+
 async def store_panel(guild_id, period, sale):
     """Returns (view, files) for the store message."""
-    featured = [item for item, _ in matchup(period)]
+    shift = await duo_shift(guild_id)
+    featured = [item for item, _ in matchup(period + shift)]
     left = await get_stock(guild_id, period)
     view = discord.ui.LayoutView(timeout=None)
     items, files = [], []
@@ -1023,7 +1032,7 @@ async def store_panel(guild_id, period, sale):
     gif = Path(__file__).with_name("store.gif")
     if gif.is_file():
         items.append(picture(gif, "store.gif"))
-    image = await asyncio.to_thread(draw_panel, period, [left[i] for i in featured], sale)
+    image = await asyncio.to_thread(draw_panel, period, [left[i] for i in featured], sale, shift)
     items.append(picture(image, "panel.png"))
     if gif.is_file():  # same gif again, under the picture
         items.append(picture(gif, "store_bottom.gif"))
@@ -1223,10 +1232,10 @@ class InventoryView(GuardedView):
         intro = "Use, gift or trade your items." if owned else "Nothing here yet. Buy something from the store."
         if backups:
             intro += f"\n**Extra backup requests ready:** {backups}"
-        parts = [text(f"### {INVENTORY_EMOJI} Your inventory\n-# {intro}")]
+        parts = [text(f"## {INVENTORY_EMOJI} Your Inventory\n-# {intro}")]
 
         if owned:
-            parts.append(discord.ui.Separator())
+            parts.append(line())
         known = [name for name, _, _ in ITEMS]
         names = sorted(owned, key=lambda n: (n not in DIRECT_ITEMS, n))
         pages = max(1, -(-len(names) // self.PER_PAGE))
@@ -1241,10 +1250,11 @@ class InventoryView(GuardedView):
             buttons = [use]
             if name not in NO_TRANSFER:
                 for label, view in (("Gift", GiftView), ("Trade", TradeView)):
-                    button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary)
+                    button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary,
+                                               emoji=GIFT_EMOJI if view is GiftView else "🔁")
                     button.callback = self.opener(view, name)
                     buttons.append(button)
-            parts += [text(f"**{name}**  `× {owned[name]}`"), discord.ui.ActionRow(*buttons)]
+            parts += [text(f"**{name}**  `× {owned[name]}`"), discord.ui.ActionRow(*buttons), line()]
 
         if pages > 1:
             turns = []
@@ -1260,13 +1270,20 @@ class InventoryView(GuardedView):
                 placeholder="Turn off an autopay...",
                 options=[discord.SelectOption(label=ITEMS[i][0], value=str(i)) for i in waiting])
             self.menu.callback = self.stop_autopay
-            parts += [discord.ui.Separator(), text(f"**⏳ Waiting for autopay**\n{lines}"),
+            parts += [text(f"**⏳ Waiting for autopay**\n{lines}"),
                       discord.ui.ActionRow(self.menu)]
-        self.add_item(discord.ui.Container(*parts))
+        if isinstance(parts[-1], discord.ui.Separator):
+            parts.pop()
+        self.add_item(luxe(*parts))
 
     def opener(self, view, name):
         async def open_view(interaction):
-            await interaction.response.send_message(view=view(self.user_id, name), ephemeral=True)
+            if view is GiftView:
+                await interaction.response.send_message(
+                    view=GiftView(self.user_id, name, self.data[0][name]),
+                    file=gift_box_file(), ephemeral=True)
+            else:
+                await interaction.response.send_message(view=view(self.user_id, name), ephemeral=True)
         return open_view
 
     def turn(self, page):
@@ -1669,24 +1686,34 @@ def fit_text(draw, xy, words, size, width, colour, font="font_extrabold.ttf"):
     draw.text(xy, words, font=face, fill=colour, anchor="mm")
 
 
-def draw_deal(left, right, colour=GOLD, stamp_text=None, one_way=False):
+def draw_deal(left, right, colour=GOLD, stamp_text=None, one_way=False, count=1):
     """left and right are (heading, item). Returns PNG bytes."""
-    image = Image.new("RGB", (1000, 320), (24, 25, 30))
+    image = Image.new("RGB", (1000, 360), (18, 18, 22))
     draw = ImageDraw.Draw(image)
-    for x, (heading, item) in ((24, left), (576, right)):
-        draw.rounded_rectangle((x, 28, x + 400, 292), 28, fill=(37, 39, 47), outline=colour, width=4)
-        middle = x + 200
-        fit_text(draw, (middle, 80), heading, 34, 360, (185, 188, 198), "font_bold.ttf")
-        draw.line((x + 60, 122, x + 340, 122), fill=(62, 65, 76), width=3)
-        fit_text(draw, (middle, 176), "1 \u00d7", 40, 360, colour)
-        fit_text(draw, (middle, 238), item, 50, 360, (255, 255, 255))
+    draw.rectangle((8, 8, 991, 351), outline=(92, 74, 38), width=2)
+    for x, (heading, item) in ((36, left), (584, right)):
+        draw.rounded_rectangle((x, 36, x + 380, 324), 24, fill=(30, 30, 37), outline=colour, width=3)
+        draw.rounded_rectangle((x + 12, 48, x + 368, 312), 16, outline=(92, 74, 38), width=1)
+        middle = x + 190
+        fit_text(draw, (middle, 96), heading, 32, 330, (188, 184, 172), "font_bold.ttf")
+        draw.line((x + 60, 138, x + 320, 138), fill=(130, 104, 52), width=2)
+        draw.polygon([(middle, 129), (middle + 9, 138), (middle, 147), (middle - 9, 138)], fill=colour)
+        fit_text(draw, (middle, 194), f"{count} \u00d7", 42, 330, colour)
+        fit_text(draw, (middle, 260), item, 48, 330, (250, 246, 236))
 
-    # the badge in the middle: one arrow for a gift, two for a trade
-    draw.ellipse((436, 96, 564, 224), fill=(24, 25, 30), outline=colour, width=5)
-    for y, way in ((160, 1),) if one_way else ((140, 1), (180, -1)):
-        tip = 500 + 36 * way
-        draw.line((500 - 36 * way, y, tip - 8 * way, y), fill=colour, width=9)
-        draw.polygon([(tip, y), (tip - 22 * way, y - 17), (tip - 22 * way, y + 17)], fill=colour)
+    # the badge in the middle: the gift box for a gift, two arrows for a trade
+    draw.line((500, 36, 500, 104), fill=(92, 74, 38), width=2)
+    draw.line((500, 256, 500, 324), fill=(92, 74, 38), width=2)
+    draw.ellipse((432, 112, 568, 248), fill=(30, 30, 37), outline=colour, width=4)
+    if one_way:
+        with Image.open(Path(__file__).with_name("gift_emoji.png")) as box:
+            box = box.convert("RGBA").resize((96, 96), Image.LANCZOS)
+        image.paste(box, (452, 132), box)
+    else:
+        for y, way in ((165, 1), (195, -1)):
+            tip = 500 + 38 * way
+            draw.line((500 - 38 * way, y, tip - 8 * way, y), fill=colour, width=8)
+            draw.polygon([(tip, y), (tip - 22 * way, y - 15), (tip - 22 * way, y + 15)], fill=colour)
 
     if stamp_text:
         image = Image.blend(image, Image.new("RGB", image.size), 0.45)  # dim the offer
@@ -1694,9 +1721,9 @@ def draw_deal(left, right, colour=GOLD, stamp_text=None, one_way=False):
         pen = ImageDraw.Draw(layer)
         face = ImageFont.truetype(str(Path(__file__).with_name("font_extrabold.ttf")), 72)
         half = pen.textlength(stamp_text, font=face) / 2 + 40
-        pen.rounded_rectangle((500 - half, 100, 500 + half, 220), 20, fill=(24, 25, 30, 245),
+        pen.rounded_rectangle((500 - half, 120, 500 + half, 240), 20, fill=(24, 25, 30, 245),
                               outline=colour, width=8)
-        pen.text((500, 160), stamp_text, font=face, fill=colour, anchor="mm")
+        pen.text((500, 180), stamp_text, font=face, fill=colour, anchor="mm")
         layer = layer.rotate(7, resample=Image.BICUBIC)
         image = Image.alpha_composite(image.convert("RGBA"), layer).convert("RGB")
 
@@ -1714,6 +1741,43 @@ def picture():
     return discord.ui.MediaGallery(discord.MediaGalleryItem("attachment://deal.png"))
 
 
+@client.tree.command(name="restock", description="Restock the shop with a new duo (owner only)")
+@app_commands.guild_only()
+@app_commands.describe(amount="Stock for every item. Leave empty for random amounts.")
+async def restock(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 99] = None):
+    if not is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    guild_id, period = str(interaction.guild_id), store_period()
+    try:
+        for index in range(len(ITEMS)):
+            await stock.update_one(
+                {"guildId": guild_id, "period": period, "item": index},
+                {"$set": {"left": amount or random.randint(1, MAX_STOCK)}}, upsert=True)
+        await next_number(guild_id, "shift")  # move on to the next duo
+    except Exception as error:
+        print("Restock failed:", error)
+        await interaction.followup.send("Restock failed. Please try again.", ephemeral=True)
+        return
+    await refresh_panels(guild_id)
+    await run_autopay(guild_id)  # anyone waiting for stock gets theirs
+    await interaction.followup.send("The shop has been restocked with a new duo.", ephemeral=True)
+
+
+def line():
+    """A divider with breathing room."""
+    return discord.ui.Separator(spacing=discord.SeparatorSpacing.large)
+
+
+def luxe(*items, colour=None):
+    return discord.ui.Container(*items, accent_colour=colour or discord.Colour.from_rgb(*GOLD))
+
+
+def gift_box_file():
+    return discord.File(Path(__file__).with_name("gift_emoji.png"), filename="gift_emoji.png")
+
+
 # ==================== gifting and trading
 GIFTS_PER_DAY = 5
 TRADES_PER_DAY = 3
@@ -1724,16 +1788,17 @@ def owner_key(guild_id, user_id):
     return {"guildId": str(guild_id), "userId": str(user_id)}
 
 
-async def use_limit(guild_id, user_id, kind, limit):
-    """Counts one gift or trade. False if today's limit is already used (India time)."""
+async def use_limit(guild_id, user_id, kind, limit, count=1):
+    """Counts gifts or trades. False if they would pass today's limit (India time)."""
     key = {**owner_key(guild_id, user_id), "day": datetime.now(STORE_TZ).date().isoformat()}
     await daily.update_one(key, {"$setOnInsert": {"gifts": 0, "trades": 0}}, upsert=True)
-    return await daily.find_one_and_update({**key, kind: {"$lt": limit}}, {"$inc": {kind: 1}}) is not None
+    return await daily.find_one_and_update(
+        {**key, kind: {"$lte": limit - count}}, {"$inc": {kind: count}}) is not None
 
 
-async def refund_limit(guild_id, user_id, kind):
+async def refund_limit(guild_id, user_id, kind, count=1):
     key = {**owner_key(guild_id, user_id), "day": datetime.now(STORE_TZ).date().isoformat()}
-    await daily.update_one({**key, kind: {"$gt": 0}}, {"$inc": {kind: -1}})
+    await daily.update_one({**key, kind: {"$gte": count}}, {"$inc": {kind: -count}})
 
 
 async def hold(guild_id, user_id, name):
@@ -1750,16 +1815,26 @@ async def release(row, new_owner=None):
     await purchases.update_one({"_id": row["_id"]}, {"$set": change, "$unset": {"held": ""}})
 
 
-async def gift(guild_id, sender_id, target_id, name):
-    """Returns "ok", "limit" or "gone"."""
-    if not await use_limit(guild_id, sender_id, "gifts", GIFTS_PER_DAY):
+async def gift(guild_id, sender_id, target_id, name, count=1):
+    """Sends all of them or none. Returns "ok", "limit" or "gone"."""
+    if not await use_limit(guild_id, sender_id, "gifts", GIFTS_PER_DAY, count):
         return "limit"
-    row = await hold(guild_id, sender_id, name)
-    if not row:
-        await refund_limit(guild_id, sender_id, "gifts")
-        return "gone"
-    await release(row, target_id)
-    return "ok"
+    held, sent = [], False
+    try:
+        for _ in range(count):
+            row = await hold(guild_id, sender_id, name)
+            if not row:
+                return "gone"
+            held.append(row)
+        for row in held:
+            await release(row, target_id)
+        sent = True
+        return "ok"
+    finally:
+        if not sent:
+            for row in held:
+                await release(row, sender_id)
+            await refund_limit(guild_id, sender_id, "gifts", count)
 
 
 async def trade(guild_id, a_id, a_item, b_id, b_item):
@@ -1823,23 +1898,63 @@ class OwnedView(GuardedView):
         await interaction.response.edit_message(view=notice("Cancelled", "Nothing was sent."))
 
 
+class GiftAmount(discord.ui.Modal):
+    def __init__(self, parent):
+        super().__init__(title="How many to gift?", timeout=60)
+        self.parent = parent
+        self.amount = discord.ui.TextInput(
+            label=f"Quantity (1 to {parent.most})", default=str(parent.count), max_length=2)
+        self.add_item(self.amount)
+
+    async def on_submit(self, interaction):
+        typed = self.amount.value.strip()
+        if self.parent.done:
+            await interaction.response.send_message("This gift is already closed.", ephemeral=True)
+        elif not re.fullmatch(r"[0-9]+", typed) or not 1 <= int(typed) <= self.parent.most:
+            await interaction.response.send_message(
+                f"Enter a number from 1 to {self.parent.most}.", ephemeral=True)
+        else:
+            self.parent.count = int(typed)
+            self.parent.build()
+            await interaction.response.edit_message(view=self.parent)
+
+
 class GiftView(OwnedView):
-    def __init__(self, user_id, name):
-        super().__init__(user_id)
-        self.name, self.target = name, None
-        self.menu = discord.ui.UserSelect(placeholder="Who gets it?")
+    def __init__(self, user_id, name, owned):
+        super().__init__(user_id, timeout=120)
+        self.name, self.owned, self.target, self.count = name, owned, None, 1
+        self.most = max(1, min(owned, GIFTS_PER_DAY))
+        self.build()
+
+    def build(self):
+        self.clear_items()
+        self.menu = discord.ui.UserSelect(
+            placeholder="Choose a member", default_values=[self.target] if self.target else [])
         self.menu.callback = self.choose
-        self.add_item(discord.ui.Container(
-            text(f"### 🎁 Gift {name}"),
+        who_gets = self.target.mention if self.target else "*not chosen yet*"
+        self.add_item(luxe(
+            discord.ui.Section(
+                text(f"## {GIFT_EMOJI} Send a Gift\n**{self.name}**\n-# You own {self.owned}"),
+                accessory=discord.ui.Thumbnail("attachment://gift_emoji.png")),
+            line(),
+            text(f"**Recipient**\u2003{who_gets}"),
             discord.ui.ActionRow(self.menu),
-            text("-# This cannot be undone."),
+            line(),
+            discord.ui.Section(
+                text(f"**Quantity**\u2003`{self.count} \u00d7`\n-# Up to {self.most} at a time"),
+                accessory=self.button("Change", self.ask_amount, discord.ButtonStyle.primary)),
+            line(),
             discord.ui.ActionRow(self.button("Send gift", self.send, discord.ButtonStyle.success),
                                  self.button("Cancel", self.cancel)),
-            accent_colour=discord.Colour.gold()))
+            text("-# This cannot be undone.")))
 
     async def choose(self, interaction):
         self.target = self.menu.values[0]
-        await interaction.response.defer()
+        self.build()
+        await interaction.response.edit_message(view=self)
+
+    async def ask_amount(self, interaction):
+        await interaction.response.send_modal(GiftAmount(self))
 
     async def send(self, interaction):
         if self.done:
@@ -1851,27 +1966,30 @@ class GiftView(OwnedView):
         self.done = True
         self.stop()
         await interaction.response.defer()
-        status = await gift(interaction.guild_id, self.user_id, self.target.id, self.name)
-        result = {"ok": f"**{self.name}** was sent to {self.target.mention}.",
-                  "limit": f"You used all {GIFTS_PER_DAY} gifts today. Resets at midnight India time.",
-                  "gone": f"You have no **{self.name}** left."}[status]
+        count, name = self.count, self.name
+        status = await gift(interaction.guild_id, self.user_id, self.target.id, name, count)
+        result = {"ok": f"**{count} \u00d7 {name}** sent to {self.target.mention}.",
+                  "limit": f"That passes your limit of {GIFTS_PER_DAY} gifted items a day. "
+                           "Resets at midnight India time.",
+                  "gone": f"You no longer have {count} \u00d7 **{name}**. Nothing was sent."}[status]
         if status != "ok":
-            await interaction.edit_original_response(view=notice("Gift", result))
+            await interaction.edit_original_response(view=notice("Gift", result), attachments=[])
             return
         try:
             file = await deal_file(
-                (f"{plain_name(interaction.user)} sends", self.name),
-                (f"{plain_name(self.target)} receives", self.name),
-                GREEN, one_way=True)
-            sent = card(text("### 🎁 Gift sent"), picture(), text(f"-# {result}"),
-                        color=discord.Colour.green())
-            await interaction.edit_original_response(view=sent, attachments=[file])
+                (f"{plain_name(interaction.user)} sends", name),
+                (f"{plain_name(self.target)} receives", name),
+                GOLD, one_way=True, count=count)
+            view = discord.ui.LayoutView(timeout=None)
+            view.add_item(luxe(text(f"## {GIFT_EMOJI} Gift Delivered"), line(), picture(),
+                               line(), text(result)))
+            await interaction.edit_original_response(view=view, attachments=[file])
         except Exception as error:  # the gift already moved, so still say so
             print("Gift picture failed:", error)
-            await interaction.edit_original_response(view=notice("Gift sent", result))
-        if status == "ok":
-            await log_transfer(interaction.guild, "Gift",
-                               f"**From:** <@{self.user_id}>\n**To:** {self.target.mention}\n**Item:** {self.name}")
+            await interaction.edit_original_response(view=notice("Gift sent", result), attachments=[])
+        await log_transfer(interaction.guild, "Gift",
+                           f"**From:** <@{self.user_id}>\n**To:** {self.target.mention}\n"
+                           f"**Item:** {count} \u00d7 {name}")
 
 
 class TradeView(OwnedView):
@@ -1883,7 +2001,8 @@ class TradeView(OwnedView):
         self.people = discord.ui.UserSelect(placeholder="Trade with who?")
         self.people.callback = self.choose_member
         self.add_item(discord.ui.Container(
-            text(f"### 🔁 Trade {name}\n-# Step 1 of 2: choose a member."), discord.ui.ActionRow(self.people),
+            text(f"## 🔁 Trade {name}\n-# Step 1 of 2: choose a member."), line(),
+            discord.ui.ActionRow(self.people), line(),
             discord.ui.ActionRow(self.button("Cancel", self.cancel)),
             accent_colour=discord.Colour.gold()))
 
@@ -1902,8 +2021,8 @@ class TradeView(OwnedView):
         self.items.callback = self.choose_item
         self.clear_items()
         self.add_item(discord.ui.Container(
-            text(f"### 🔁 Trade {self.name} with {target.mention}\n-# Step 2 of 2: choose what you want."),
-            discord.ui.ActionRow(self.items),
+            text(f"## 🔁 Trade {self.name}\n-# Step 2 of 2: choose what you want from them."), line(),
+            text(f"**Partner**\u2003{target.mention}"), discord.ui.ActionRow(self.items), line(),
             discord.ui.ActionRow(self.button("Send offer", self.send, discord.ButtonStyle.success),
                                  self.button("Cancel", self.cancel)),
             accent_colour=discord.Colour.gold()))
@@ -1941,12 +2060,14 @@ class TradeOffer(OwnedView):
     def __init__(self, number, sender, give, target, want):
         super().__init__(target.id, timeout=TRADE_SECONDS)
         self.sender_id, self.give, self.want, self.message = sender.id, give, want, None
-        self.title = f"### Trade offer #{number:03d}"
+        self.title = f"## Trade Offer #{number:03d}"
         self.sides = ((f"{plain_name(sender)} gives", give), (f"{plain_name(target)} gives", want))
         ends = int(time.time()) + TRADE_SECONDS
         self.add_item(discord.ui.Container(
             text(f"{self.title}\n<@{sender.id}> wants to trade with <@{target.id}>"),
+            line(),
             picture(),
+            line(),
             discord.ui.ActionRow(self.button("Accept", self.accept, discord.ButtonStyle.success),
                                  self.button("Decline", self.decline, discord.ButtonStyle.danger)),
             text(f"-# Only <@{target.id}> can answer. Expires <t:{ends}:R>."),
@@ -1957,8 +2078,9 @@ class TradeOffer(OwnedView):
 
     async def closed(self, body, colour, stamp_text):
         """The finished card and its stamped picture, ready for an edit."""
-        view = card(text(f"{self.title}\n{body}"), picture(),
-                    color=discord.Colour.from_rgb(*colour))
+        view = discord.ui.LayoutView(timeout=None)
+        view.add_item(luxe(text(self.title), line(), picture(), line(), text(body),
+                           colour=discord.Colour.from_rgb(*colour)))
         return {"view": view, "attachments": [await self.file(colour, stamp_text)]}
 
     async def interaction_check(self, interaction):
@@ -2048,7 +2170,7 @@ GUIDE = """### Merchant Guide
 `m give @user 10` - send Raid Coins
 `/inventory` - use, gift or trade your items
 Buy from the store panel with the **Buy** button.
-You get 5 gifts and 3 trades per day."""
+You can gift 5 items and make 3 trades per day."""
 
 PIRO_LINES = [
     "Help is on the way. Estimated arrival: never.",
