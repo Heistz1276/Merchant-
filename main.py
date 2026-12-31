@@ -1535,7 +1535,8 @@ class InventoryView(GuardedView):
         self.names = sorted(owned, key=lambda n: (n not in DIRECT_ITEMS, n))
         self.selected = selected if selected in owned else next(iter(self.names), None)
 
-        parts = [discord.ui.MediaGallery(discord.MediaGalleryItem("attachment://satchel.png"))]
+        parts = [text(f"## {INVENTORY_EMOJI} Your Inventory"),
+                 discord.ui.MediaGallery(discord.MediaGalleryItem("attachment://satchel.png"))]
         if backups:
             parts.append(text(f"**Extra backup requests ready:** {backups}"))
 
