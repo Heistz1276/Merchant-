@@ -7,10 +7,12 @@ import random
 import re
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from datetime import time as clock
 from pathlib import Path
 
+import aiohttp
 import discord
 import psutil
 from discord import app_commands
@@ -31,12 +33,12 @@ settings = None
 counters = None
 autopay = None
 tickets = None
-database = blacklist = daily = None
+database = blacklist = daily = shop_orders = None
 STARTED = time.time()
 
 
 async def connect(uri):
-    global balances, logs, purchases, panels, stock, settings, counters, autopay, tickets, database, blacklist, daily
+    global balances, logs, purchases, panels, stock, settings, counters, autopay, tickets, database, blacklist, daily, shop_orders
     client = AsyncMongoClient(uri)
     await client.admin.command("ping")
     database = client["merchant"]
@@ -51,6 +53,7 @@ async def connect(uri):
     tickets = database["tickets"]
     blacklist = database["blacklist"]
     daily = database["daily"]  # gifts and trades used per person per day
+    shop_orders = database["shop_orders"]  # shop API charges not yet delivered
     await blacklist.create_index([("guildId", 1), ("userId", 1)], unique=True)
     await daily.create_index([("guildId", 1), ("userId", 1), ("day", 1)], unique=True)
     # a trade cut off by a restart must not leave items locked
@@ -108,7 +111,11 @@ def today():
 async def get_wallet(guild_id, user_id):
     row = await balances.find_one({"guildId": str(guild_id), "userId": str(user_id)}) or {}
     sent = row.get("dailySent", 0) if row.get("dailyDate") == today() else 0
-    return row.get("rc", 0), sent, row.get("infinite", False)
+    infinite = row.get("infinite", False)
+    rc = row.get("rc", 0)
+    if use_api():
+        rc = 0 if infinite else await api_balance(user_id)
+    return rc, sent, infinite
 
 
 # Moves RC between two people. Returns the sender's new balance ("∞" if infinite),
@@ -160,6 +167,136 @@ async def transfer_rc(guild_id, from_id, to_id, amount, limit):
     return row["rc"]
 
 
+# ==================== shop API (RC is held by the crusher bot)
+class ShopError(Exception):
+    pass
+
+
+def env_first(*names):
+    return next((os.getenv(n, "").strip() for n in names if os.getenv(n, "").strip()), "")
+
+
+def shop_url():
+    url = env_first("SHOP_API_URL", "SHOP_URL", "BASE_URL").rstrip("/")
+    return url.removesuffix("/api/shop")
+
+
+def shop_token():
+    return env_first("SHOP_API_TOKEN", "API_TOKEN", "SHOP_API_KEY", "API_KEY").removeprefix("Bearer ").strip()
+
+
+def use_api():
+    return bool(shop_url() and shop_token())
+
+
+API_PER_MINUTE = 100  # the API allows 120
+api_calls = deque()
+api_session = None
+blocked_until = 0.0
+
+
+async def api_wait():
+    """Stays under the rate limit and obeys Retry-After."""
+    while True:
+        now = time.monotonic()
+        while api_calls and now - api_calls[0] >= 60:
+            api_calls.popleft()
+        delay = blocked_until - now
+        if len(api_calls) >= API_PER_MINUTE:
+            delay = max(delay, 60 - (now - api_calls[0]))
+        if delay <= 0:
+            api_calls.append(now)
+            return
+        await asyncio.sleep(delay)
+
+
+async def api_request(method, path, body=None):
+    """Returns (status, json). Retries are safe: a repeated orderId is not charged twice."""
+    global api_session, blocked_until
+    if api_session is None or api_session.closed:
+        # long timeout: a sleeping Render service can take about a minute to wake
+        api_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=70))
+    headers = {"Authorization": f"Bearer {shop_token()}"}
+    problem_text = "no answer"
+    for attempt in range(3):
+        await api_wait()
+        try:
+            async with api_session.request(method, shop_url() + path, json=body, headers=headers) as response:
+                if response.status == 429:
+                    try:
+                        pause = float(response.headers.get("Retry-After", 5))
+                    except ValueError:
+                        pause = 5
+                    blocked_until = time.monotonic() + pause
+                    problem_text = "rate limited"
+                    continue
+                if response.status >= 500:
+                    problem_text = f"server error {response.status}"
+                else:
+                    return response.status, await response.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
+            problem_text = type(error).__name__
+        await asyncio.sleep(2 * (attempt + 1))
+    raise ShopError(f"Shop API {path}: {problem_text}")
+
+
+async def api_balance(user_id):
+    status, data = await api_request("GET", f"/api/shop/balance/{user_id}")
+    if status != 200 or not data.get("ok"):
+        raise ShopError(f"Balance failed: {status} {data}")
+    return data["balance"]
+
+
+async def api_change(kind, user_id, amount, order, reason):
+    """kind is "purchase" or "refund". Returns (True, balance) or (False, balance) if too poor."""
+    status, data = await api_request("POST", f"/api/shop/{kind}", {
+        "userId": str(user_id), "amount": int(amount), "orderId": order, "reason": reason[:100]})
+    if status == 200 and data.get("ok"):
+        return True, data.get("balanceAfter")
+    if status == 409 and data.get("code") == "INSUFFICIENT":
+        return False, data.get("balanceAfter")
+    raise ShopError(f"{kind} failed: {status} {data}")
+
+
+async def undo_order(pending):
+    """Returns the RC for a charge that was never delivered."""
+    order, user_id, amount = pending["_id"], pending["userId"], pending["amount"]
+    if not await purchases.find_one({"order": order}):
+        # We may not know whether the charge went through. Sending it again with the
+        # same orderId makes sure it did exactly once, so the refund is always right.
+        charged, _ = await api_change("purchase", user_id, amount, order, "Confirm failed order")
+        if charged:
+            await api_change("refund", user_id, amount, order, "Order failed")
+    await shop_orders.delete_one({"_id": order})
+
+
+@tasks.loop(minutes=2)
+async def settle_orders():
+    old = datetime.now(timezone.utc) - timedelta(minutes=10)  # never touch one in progress
+    async for pending in shop_orders.find({"at": {"$lt": old}}):
+        try:
+            await undo_order(pending)
+        except Exception as error:
+            print(f"Order {pending['_id']} still needs a refund:", error)
+
+
+COOLDOWN_SECONDS = 4
+last_used = {}
+
+
+def cooldown(user_id):
+    """Seconds this person still has to wait, or 0 (which starts a new cooldown)."""
+    now = time.monotonic()
+    left = last_used.get(user_id, 0) + COOLDOWN_SECONDS - now
+    if left > 0:
+        return int(left) + 1
+    last_used[user_id] = now
+    return 0
+
+
+NOT_WITH_API = "❌ RC is managed by the crusher bot now, so this command is turned off here."
+
+
 # ==================== shop: settings and text commands
 PREFIX = "m"
 
@@ -179,8 +316,437 @@ INVENTORY_EMOJI = "📦"
 GIFT_EMOJI = "🎁"
 TRADE_EMOJI = "🔁"
 POLICY_EMOJI = "📜"
-# The two newest emoji pictures live here, so main.py is the only file to copy
+SALE_EMOJI = "🏷️"
+# The newest emoji pictures live here, so main.py is the only file to copy
 EMBEDDED_IMAGES = {
+    "sales_emoji.png": (
+        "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"),
     "trade_emoji.png": (
         "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAMAAAD04JH5AAABgFBMVEWam2pbliNhZVfi4ddSZSigpJvJtJzd3d3b2de1zKDl5eZ3"
         "kWWb01fWp2PX2qVaKwmwsLA3VySmYg60sa69wsLhjzuEfoKXl5eJqjfjyXI9ggDEtaqOzzj//7bOxbkxIxd/gYHPdxz/qqp/AAB/"
@@ -551,6 +1117,8 @@ async def start_transfer(client, message, target_id, amount):
     async def say(content):
         await message.reply(content, mention_author=False)
 
+    if use_api():
+        return await say(NOT_WITH_API)
     if target_id == message.author.id and not is_owner(message.author.id):
         return await say("❌ You can't give RC to yourself.")
     target = discord.utils.get(message.mentions, id=target_id)
@@ -583,6 +1151,7 @@ LOG_CHANNELS = {
 TICKET_CATEGORY = "Ticket #"  # "Ticket #1", then "Ticket #2" once 50 tickets are open
 VIP_ROLE = "VIP"
 VIP_CATEGORY = "VIP Lounge"
+MANAGER_ROLE = "Shop-manager"  # pinged in every ticket
 LOG_COLOUR = discord.Colour(0x95A5A6)
 setup_lock = asyncio.Lock()  # so two actions at once never create two of anything
 
@@ -659,6 +1228,24 @@ async def vip_role(guild):
         return role
 
 
+async def manager_role(guild):
+    """The Shop-manager role that handles tickets, created if needed."""
+    async with setup_lock:
+        key = {"guildId": str(guild.id)}
+        saved = await settings.find_one(key) or {}
+        role = guild.get_role(saved.get("manager_role", 0))
+        if role is None:
+            role = discord.utils.get(guild.roles, name=MANAGER_ROLE) or await guild.create_role(
+                name=MANAGER_ROLE, colour=discord.Colour.teal(), hoist=True, mentionable=True)
+            await settings.update_one(key, {"$set": {"manager_role": role.id}}, upsert=True)
+        if not role.mentionable:  # otherwise the ticket ping reaches nobody
+            try:
+                await role.edit(mentionable=True)
+            except discord.HTTPException as error:
+                print(f"Couldn't make {MANAGER_ROLE} mentionable:", error)
+        return role
+
+
 async def staff_role(guild, name):
     """Creates a moderator role if it doesn't exist. Existing roles are left as they are."""
     async with setup_lock:
@@ -668,7 +1255,8 @@ async def staff_role(guild, name):
 
 async def setup_server(guild):
     steps = [(f"{kind} log", log_channel(guild, kind)) for kind in LOG_CHANNELS]
-    steps += [("ticket category", ticket_category(guild)), ("VIP lounge", vip_role(guild))]
+    steps += [("ticket category", ticket_category(guild)), ("VIP lounge", vip_role(guild)),
+              (f"{MANAGER_ROLE} role", manager_role(guild))]
     steps += [(f"{name} role", staff_role(guild, name)) for name in STAFF_ROLES]
     for label, step in steps:
         try:
@@ -724,7 +1312,7 @@ async def log_purchase(guild, user, receipt):
             f"**Price each:** `{receipt['price']} RC`{' (67% OFF)' if receipt['sale'] else ''}\n"
             f"**Total paid:** `{receipt['paid']} RC`\n"
             f"**Balance after:** `{receipt['balance']} RC`\n"
-            f"**Stock left:** {receipt['left']}/{MAX_STOCK}\n"
+            f"**Stock left:** {receipt['left']}\n"
             f"**Purchased:** {stamp(receipt['at'])}\n**Order ID:** `{receipt['order'][:8]}`",
             f"**Purchased by:** {user.mention}",
             footer=f"{receipt['quantity']} × {receipt['item']} added to inventory")
@@ -771,6 +1359,9 @@ async def open_ticket(guild, member, row):
     overwrites[member] = discord.PermissionOverwrite(
         view_channel=True, send_messages=True, attach_files=True, read_message_history=True)
     slug = re.sub(r"[^a-z0-9]+", "-", row["item"].lower()).strip("-")
+    manager = await manager_role(guild)
+    overwrites[manager] = discord.PermissionOverwrite(
+        view_channel=True, send_messages=True, attach_files=True, read_message_history=True)
     channel = await category.create_text_channel(f"ticket-{number:03}-{slug}", overwrites=overwrites)
     now = datetime.now(timezone.utc)
     try:
@@ -778,19 +1369,21 @@ async def open_ticket(guild, member, row):
             "guildId": str(guild.id), "channelId": channel.id, "number": number, "userId": str(member.id),
             "userTag": who(member), "channelName": channel.name,
             "item": row["item"], "order": row.get("order", ""), "createdAt": now, "open": True})
-        owners = [i.strip() for i in os.getenv("OWNER_ID", "").split(",") if i.strip()]
-        staff = " ".join(f"<@{i}>" for i in owners) or "the team"
+        if row["item"] in STAFF_ROLES:  # a role needs no details from the buyer
+            message = f"{member.mention}, thanks for redeeming. A shop manager will give you your role."
+        else:
+            message = (f"{member.mention}, thanks for redeeming. Tell us the details here "
+                       f"(name, colour, title, time, whatever fits your item).")
         view = discord.ui.LayoutView(timeout=None)
         view.add_item(discord.ui.Container(
             text(f"## Ticket #{number:03} · {row['item']}"),
             discord.ui.Separator(),
-            text(f"{member.mention}, thanks for redeeming. Tell us the details here "
-                 f"(name, colour, title, time, whatever fits your item).\n**Staff:** {staff}"),
+            text(f"{message}\n**Staff:** {manager.mention}"),
             discord.ui.Separator(),
             discord.ui.ActionRow(TicketDelete()),
             text("-# Only staff can delete this ticket, after your item is delivered."),
             accent_colour=LOG_COLOUR))
-        await channel.send(view=view, allowed_mentions=discord.AllowedMentions(users=True))
+        await channel.send(view=view, allowed_mentions=discord.AllowedMentions(users=True, roles=[manager]))
     except Exception:  # never leave a half-made ticket behind
         await tickets.delete_many({"channelId": channel.id})
         await channel.delete()
@@ -826,8 +1419,11 @@ async def close_ticket(channel_id):
     return await tickets.find_one_and_update({"channelId": channel_id, "open": True}, {"$set": {"open": False}})
 
 
-def is_staff(interaction):
-    return is_owner(interaction.user.id) or interaction.permissions.manage_channels
+async def is_staff(interaction):
+    if is_owner(interaction.user.id) or interaction.permissions.manage_channels:
+        return True
+    saved = await settings.find_one({"guildId": str(interaction.guild_id)}) or {}
+    return interaction.user.get_role(saved.get("manager_role", 0)) is not None
 
 
 class TicketDelete(discord.ui.DynamicItem[discord.ui.Button], template=r"ticket:delete"):
@@ -843,7 +1439,7 @@ class TicketDelete(discord.ui.DynamicItem[discord.ui.Button], template=r"ticket:
         return await allowed(interaction)
 
     async def callback(self, interaction):
-        if not is_staff(interaction):
+        if not await is_staff(interaction):
             await interaction.response.send_message("Only staff can delete tickets.", ephemeral=True)
             return
         await interaction.response.send_message(view=TicketDeleteConfirm(), ephemeral=True)
@@ -859,7 +1455,7 @@ class TicketDeleteConfirm(GuardedView):
             discord.ui.ActionRow(yes)))
 
     async def confirm(self, interaction):
-        if not is_staff(interaction):
+        if not await is_staff(interaction):
             return
         await interaction.response.defer()
         ticket = await close_ticket(interaction.channel_id)
@@ -897,6 +1493,11 @@ class Merchant(discord.Client):
         await self.load_emojis()
         self.add_dynamic_items(StoreBuy, StoreAutopay, StorePolicy, TicketDelete)  # panel buttons keep working after a restart
         rotate_store.start()
+        if use_api():
+            settle_orders.start()
+            print("RC source: shop API at", shop_url())
+        else:
+            print("RC source: local database (set SHOP_API_URL and SHOP_API_TOKEN to use the API)")
         midnight_restock.start()
         await self.tree.sync()
 
@@ -915,6 +1516,7 @@ class Merchant(discord.Client):
             "GIFT_EMOJI": ("gift_box", "gift_emoji.png"),
             "TRADE_EMOJI": ("policy_arrows", "policy_emoji.png"),  # swapped on purpose
             "POLICY_EMOJI": ("trade_board", "trade_emoji.png"),
+            "SALE_EMOJI": ("sales_deal", "sales_emoji.png"),
         }
         try:
             existing = await self.fetch_application_emojis()
@@ -982,6 +1584,8 @@ class Merchant(discord.Client):
             await message.reply(view=card(text(GUIDE)), mention_author=False)
             return
         action, target_id, amount = command
+        if action == "balance" and cooldown(message.author.id):
+            return
 
         try:
             if action == "give":
@@ -1018,6 +1622,10 @@ client = Merchant()
 @client.tree.command(name="balance", description="Check your Raid Coin balance")
 @app_commands.guild_only()
 async def balance(interaction: discord.Interaction, user: discord.User = None):
+    wait = cooldown(interaction.user.id)
+    if wait:
+        await interaction.response.send_message(f"Slow down. Try again in {wait}s.", ephemeral=True)
+        return
     await interaction.response.defer()
     target = user or interaction.user
     name = discord.utils.escape_markdown(target.display_name)
@@ -1031,6 +1639,9 @@ async def set_rc(interaction: discord.Interaction, user: discord.User,
                  amount: app_commands.Range[int, 0, 1_000_000_000]):
     if not is_owner(interaction.user.id):
         await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
+        return
+    if use_api():
+        await interaction.response.send_message(NOT_WITH_API, ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)  # only you can see the reply
     await interaction.followup.send(
@@ -1055,7 +1666,7 @@ STORE_TZ = timezone(timedelta(hours=5, minutes=30))  # India time
 WEEK_OFFSET = 4 * 24 * 60 * 60 - int(STORE_TZ.utcoffset(None).total_seconds())
 SALE_LENGTH = 24 * 60 * 60       # the sale lasts the whole restock day
 SALE_PERCENT = 67
-PANEL_LAYOUT = 6                 # raise this to redraw panels already posted
+PANEL_LAYOUT = 7                 # raise this to redraw panels already posted
 MAX_STOCK = 15                   # each item restocks with 1 to this many
 
 # (name, price, description). The panel pictures show these prices, so change both together.
@@ -1090,12 +1701,19 @@ LEFT = [(0, 1), (8, 2), (2, 3), (5, 4), (7, 5), (10, 6), (12, 7)]   # (item, pan
 RIGHT = [(4, 1), (9, 2), (3, 3), (1, 4), (6, 5), (11, 6), (13, 7)]
 
 
-restocked_at = {}  # guild id -> time of its last /restock; its weeks count from there
+restocked_at = {}  # guild id -> time of its last new week; its weeks count from there
+# Choices made in /restock. Each lasts until that store week ends.
+chosen_duo = {}    # guild id -> {"period": week, "items": [left item, right item]}
+chosen_sale = {}   # guild id -> {"period": week, "until": time the sale ends, 0 for off}
+MAX_QUANTITY = 99  # most of one item /restock can put in stock
 
 
 async def load_restock_times():
     async for row in settings.find({"restocked_at": {"$exists": True}}):
         restocked_at[row["guildId"]] = row["restocked_at"]
+    for field, cache in (("duo", chosen_duo), ("sale_choice", chosen_sale)):
+        async for row in settings.find({field: {"$exists": True}}):
+            cache[row["guildId"]] = row[field]
 
 
 def store_period(guild_id):
@@ -1145,8 +1763,17 @@ def matchup(week):
     return SCHEDULE[week % len(SCHEDULE)]
 
 
+def sale_end(guild_id):
+    """When this week's sale ends (or ended). 0 if it was switched off."""
+    period = store_period(guild_id)
+    choice = chosen_sale.get(str(guild_id))
+    if choice and choice["period"] == period:
+        return choice["until"]
+    return week_start(period) + SALE_LENGTH
+
+
 def is_sale(guild_id):
-    return time.time() - week_start(store_period(guild_id)) < SALE_LENGTH
+    return time.time() < sale_end(guild_id)
 
 
 def price_of(index, sale):
@@ -1177,7 +1804,7 @@ async def get_stock(guild_id, period):
 async def repair_empty_stock():
     async for row in stock.find({"left": 0}):
         period = store_period(row["guildId"])
-        if row["period"] != period:
+        if row["period"] != period or row.get("manual"):
             continue
         start = datetime.fromtimestamp(week_start(period), timezone.utc)
         sold = await purchases.find_one(
@@ -1224,10 +1851,10 @@ def side_picture(folder, pick, side):
     return result
 
 
-def draw_panel(period, amounts, sale=False, shift=0):
-    """Builds this week's matchup and writes the quantities. Returns PNG bytes."""
+def draw_panel(picks, amounts, sale=False):
+    """Builds the panel for two items and writes the quantities. Returns PNG bytes."""
     folder = Path(__file__).parent
-    first, second = matchup(week_number(period) + shift)
+    first, second = picks
     left_item, right_item = first[0], second[0]
     image = side_picture(folder, first, 0)
     other = side_picture(folder, second, 1)
@@ -1268,10 +1895,19 @@ async def duo_shift(guild_id):
     return row["value"] if row else 0
 
 
+async def featured_picks(guild_id, period):
+    """The two (item, panel number) picks on display: chosen in /restock, or the weekly rotation."""
+    choice = chosen_duo.get(str(guild_id))
+    if choice and choice["period"] == period:
+        art = {pick[0]: pick for pick in LEFT + RIGHT}
+        return [art[i] for i in choice["items"]]
+    return list(matchup(week_number(period) + await duo_shift(guild_id)))
+
+
 async def store_panel(guild_id, period, sale):
     """Returns (view, files) for the store message."""
-    shift = await duo_shift(guild_id)
-    featured = [item for item, _ in matchup(week_number(period) + shift)]
+    picks = await featured_picks(guild_id, period)
+    featured = [item for item, _ in picks]
     left = await get_stock(guild_id, period)
     view = discord.ui.LayoutView(timeout=None)
     items, files = [], []
@@ -1285,15 +1921,15 @@ async def store_panel(guild_id, period, sale):
     gif = Path(__file__).with_name("store.gif")
     if gif.is_file():
         items.append(picture(gif, "store.gif"))
-    image = await asyncio.to_thread(draw_panel, period, [left[i] for i in featured], sale, shift)
+    image = await asyncio.to_thread(draw_panel, picks, [left[i] for i in featured], sale)
     items.append(picture(image, "panel.png"))
     if gif.is_file():  # same gif again, under the picture
         items.append(picture(gif, "store_bottom.gif"))
     if sale:
-        ends = week_start(period) + SALE_LENGTH
+        ends = sale_end(guild_id)
         items.append(discord.ui.Separator())
         items.append(discord.ui.TextDisplay(
-            f"## 🔥 {SALE_PERCENT}% OFF — Restock Day!\n-# Sale ends <t:{ends}:R>"))
+            f"## {SALE_EMOJI} {SALE_PERCENT}% OFF — Restock Day!\n-# Sale ends <t:{ends}:R>"))
     for i in featured:  # name and price, then Buy and Autopay
         name, price, _ = ITEMS[i]
         shown = f"~~{price}~~ `{price_of(i, True)} RC`" if sale else f"`{price} RC`"
@@ -1373,6 +2009,10 @@ class QuantityModal(discord.ui.Modal):
         return await allowed(interaction)
 
     async def on_submit(self, interaction):
+        wait = cooldown(interaction.user.id)
+        if wait:
+            await interaction.response.send_message(f"Slow down. Try again in {wait}s.", ephemeral=True)
+            return
         await interaction.response.defer(ephemeral=True, thinking=True)
         await offer(interaction, self.index, self.period, self.quantity.value.strip())
 
@@ -1431,6 +2071,34 @@ async def purchase(guild_id, user_id, index, quantity, period, price):
 
     row, paid, order = None, 0, uuid.uuid4().hex
     at = datetime.now(timezone.utc)
+    if use_api() and not (await balances.find_one(key) or {}).get("infinite"):
+        pending = {"_id": order, "userId": str(user_id), "amount": total, "at": at}
+        try:
+            await shop_orders.insert_one(pending)
+            charged, balance_after = await api_change(
+                "purchase", user_id, total, order, f"{quantity} x {name}")
+            if not charged:
+                await shop_orders.delete_one({"_id": order})
+                await stock.update_one(item, {"$inc": {"left": quantity}})
+                return "poor", None
+            await purchases.insert_many([
+                {**key, "item": name, "price": price, "order": order, "redeemed": False, "at": at}
+                for _ in range(quantity)])
+        except Exception:
+            await stock.update_one(item, {"$inc": {"left": quantity}})
+            try:
+                await purchases.delete_many({"order": order})
+                await undo_order(pending)
+            except Exception as error:  # settle_orders tries again later
+                print(f"Order {order} still needs a refund:", error)
+            raise
+        try:
+            await shop_orders.delete_one({"_id": order})
+        except Exception as error:  # settle_orders sees the items and just removes it
+            print("Couldn't clear the order:", error)
+        await write_log({**key, "item": name, "quantity": quantity}, -total, balance_after, user_id)
+        return "ok", {"item": name, "quantity": quantity, "price": price, "paid": total, "sale": sale,
+                      "balance": balance_after, "left": after["left"], "order": order, "at": at}
     try:
         row = await balances.find_one_and_update(
             {**key, "$or": [{"infinite": True}, {"rc": {"$gte": total}}]},
@@ -1692,6 +2360,7 @@ class RedeemConfirm(GuardedView):
 
 # ==================== autopay
 autopay_lock = asyncio.Lock()  # so one autopay can never buy twice
+autopay_checked = {}
 
 
 async def buy_waiting(guild_id, user_id=None):
@@ -1709,8 +2378,18 @@ async def buy_waiting(guild_id, user_id=None):
         period, price = store_period(guild_id), price_of(order["item"], is_sale(guild_id))
         if price > order["maxPrice"]:
             continue
-        rc, _, infinite = await get_wallet(guild_id, buyer)
-        if (not infinite and rc < price) or (await get_stock(guild_id, period))[index] < 1:
+        if (await get_stock(guild_id, period))[index] < 1:
+            continue
+        if use_api() and not user_id:  # the background loop asks the API every 5 minutes
+            if time.monotonic() - autopay_checked.get(order["_id"], -300) < 300:
+                continue
+            autopay_checked[order["_id"]] = time.monotonic()
+        try:
+            rc, _, infinite = await get_wallet(guild_id, buyer)
+        except ShopError as error:
+            print("Autopay balance check failed:", error)
+            continue
+        if not infinite and rc < price:
             continue
         try:
             member = guild.get_member(buyer) or await guild.fetch_member(buyer)
@@ -2120,33 +2799,200 @@ def picture():
     return discord.ui.MediaGallery(discord.MediaGalleryItem("attachment://deal.png"))
 
 
-@client.tree.command(name="restock", description="Restock the shop with a new duo (owner only)")
+async def set_stock(guild_id, items, amount, add=False):
+    """Sets (or adds to) the stock of these items. None means a random amount each."""
+    period = store_period(guild_id)
+    await get_stock(guild_id, period)  # makes sure every row exists
+    for index in items:
+        key = {"guildId": str(guild_id), "period": period, "item": index}
+        value = random.randint(1, MAX_STOCK) if amount is None else amount
+        if add:
+            value = {"$min": [MAX_QUANTITY, {"$add": ["$left", value]}]}
+        await stock.update_one(key, [{"$set": {"left": value, "manual": True}}])
+
+
+async def save_choice(guild_id, field, cache, value):
+    await settings.update_one({"guildId": str(guild_id)}, {"$set": {field: value}}, upsert=True)
+    cache[str(guild_id)] = value
+
+
+async def new_week(guild_id):
+    """Fresh random stock, the next duo and a 24 hour sale."""
+    guild_id = str(guild_id)
+    now = int(time.time())
+    await settings.update_one({"guildId": guild_id}, {"$set": {"restocked_at": now}}, upsert=True)
+    restocked_at[guild_id] = now
+    for index in range(len(ITEMS)):
+        await stock.update_one(
+            {"guildId": guild_id, "period": now, "item": index},
+            {"$set": {"left": random.randint(1, MAX_STOCK)}}, upsert=True)
+    await next_number(guild_id, "shift")  # move on to the next duo
+
+
+class StockAmount(discord.ui.Modal):
+    def __init__(self, parent, add):
+        super().__init__(title="Add to stock" if add else "Set the stock", timeout=300)
+        self.parent, self.add = parent, add
+        self.amount = discord.ui.TextInput(
+            label="How many to add?" if add else "New quantity (0 = sold out)",
+            placeholder=f"0 to {MAX_QUANTITY}", max_length=2)
+        self.add_item(self.amount)
+
+    async def interaction_check(self, interaction):
+        return await allowed(interaction) and is_owner(interaction.user.id)
+
+    async def on_submit(self, interaction):
+        typed = self.amount.value.strip()
+        if not re.fullmatch(r"[0-9]{1,2}", typed):
+            await interaction.response.send_message(f"Enter a number from 0 to {MAX_QUANTITY}.", ephemeral=True)
+            return
+        await self.parent.change_stock(interaction, int(typed), self.add)
+
+    async def on_error(self, interaction, error):
+        print("Stock box failed:", error)
+        await interaction.followup.send(ERROR, ephemeral=True)
+
+
+class RestockView(GuardedView):
+    """The owner's private control panel for the shop."""
+
+    def __init__(self, guild_id, left, featured, selected=(), note="", confirm_week=False):
+        super().__init__(timeout=600)
+        self.guild_id, self.selected, self.featured = guild_id, list(selected), list(featured)
+        self.confirm_week = confirm_week
+        sale = is_sale(guild_id)
+        reset = next_reset(store_period(guild_id))
+
+        rows = "\n".join(
+            f"{'▸ ' if i in self.selected else ''}**{item[0]}** · {stock_label(left[i])}"
+            f"{' · on display' if i in featured else ''}"
+            for i, item in enumerate(ITEMS))
+        status = f"on, ends <t:{sale_end(guild_id)}:R>" if sale else "off"
+
+        self.pick = discord.ui.Select(
+            placeholder="1. Choose items to restock", min_values=1, max_values=len(ITEMS),
+            options=[discord.SelectOption(label=item[0], value=str(i), default=i in self.selected,
+                                          description=stock_label(left[i])) for i, item in enumerate(ITEMS)])
+        self.pick.callback = self.choose
+        self.duo = discord.ui.Select(
+            placeholder="Change the 2 items on display", min_values=2, max_values=2,
+            options=[discord.SelectOption(label=item[0], value=str(i), default=i in featured)
+                     for i, item in enumerate(ITEMS)])
+        self.duo.callback = self.display
+
+        none = not self.selected
+        primary, plain = discord.ButtonStyle.primary, discord.ButtonStyle.secondary
+        actions = [self.button("Set quantity", self.ask_set, primary, none),
+                   self.button("Add more", self.ask_add, primary, none),
+                   self.button("Random", self.randomise, plain, none),
+                   self.button("Sold out", self.empty, discord.ButtonStyle.danger, none),
+                   self.button("Select all", self.select_all)]
+        shop = [self.button("Stop sale" if sale else "Start sale", self.toggle_sale),
+                self.button("Confirm new week" if confirm_week else "New week", self.week,
+                            discord.ButtonStyle.danger if confirm_week else plain)]
+
+        parts = [text(f"## {SALE_EMOJI} Restock Panel\n-# Only you can see this. Changes go live at once."),
+                 discord.ui.Separator(), text(rows),
+                 text(f"**Sale:** {status}\n**Next restock:** <t:{reset}:R>"),
+                 discord.ui.Separator(), discord.ui.ActionRow(self.pick),
+                 text("**2.** Choose what to do with them"), discord.ui.ActionRow(*actions),
+                 discord.ui.Separator(), discord.ui.ActionRow(self.duo), discord.ui.ActionRow(*shop)]
+        if note:
+            parts.append(text(note))
+        self.add_item(luxe(*parts))
+
+    def button(self, label, callback, style=discord.ButtonStyle.secondary, disabled=False):
+        button = discord.ui.Button(label=label, style=style, disabled=disabled)
+        button.callback = callback
+        return button
+
+    async def interaction_check(self, interaction):
+        return await allowed(interaction) and is_owner(interaction.user.id)
+
+    @classmethod
+    async def build(cls, guild_id, selected=(), note="", confirm_week=False):
+        period = store_period(guild_id)
+        left = await get_stock(guild_id, period)
+        featured = [item for item, _ in await featured_picks(guild_id, period)]
+        return cls(guild_id, left, featured, selected, note, confirm_week)
+
+    async def redraw(self, interaction, note="", confirm_week=False):
+        view = await self.build(self.guild_id, self.selected, note, confirm_week)
+        self.stop()
+        await interaction.edit_original_response(view=view)
+
+    async def publish(self, interaction, note):
+        """Shows the change in the store, then on this panel."""
+        await reset_store(interaction.guild)
+        await run_autopay(self.guild_id)  # anyone waiting for stock gets theirs
+        await self.redraw(interaction, note)
+
+    async def change_stock(self, interaction, amount, add=False):
+        await interaction.response.defer()
+        await set_stock(self.guild_id, self.selected, amount, add)
+        await self.publish(interaction, f"{TICK_EMOJI} Updated {len(self.selected)} item(s).")
+
+    async def choose(self, interaction):
+        self.selected = [int(value) for value in self.pick.values]
+        await interaction.response.defer()
+        await self.redraw(interaction)
+
+    async def select_all(self, interaction):
+        self.selected = list(range(len(ITEMS)))
+        await interaction.response.defer()
+        await self.redraw(interaction)
+
+    async def ask_set(self, interaction):
+        await interaction.response.send_modal(StockAmount(self, False))
+
+    async def ask_add(self, interaction):
+        await interaction.response.send_modal(StockAmount(self, True))
+
+    async def randomise(self, interaction):
+        await self.change_stock(interaction, None)
+
+    async def empty(self, interaction):
+        await self.change_stock(interaction, 0)
+
+    async def display(self, interaction):
+        items = [int(value) for value in self.duo.values]
+        await interaction.response.defer()
+        await save_choice(self.guild_id, "duo", chosen_duo,
+                          {"period": store_period(self.guild_id), "items": items})
+        await self.publish(interaction, f"{TICK_EMOJI} Now showing **{ITEMS[items[0]][0]}** and "
+                                        f"**{ITEMS[items[1]][0]}**.")
+
+    async def toggle_sale(self, interaction):
+        await interaction.response.defer()
+        period = store_period(self.guild_id)
+        until = 0 if is_sale(self.guild_id) else min(int(time.time()) + SALE_LENGTH, next_reset(period))
+        await save_choice(self.guild_id, "sale_choice", chosen_sale, {"period": period, "until": until})
+        await self.publish(interaction, f"{TICK_EMOJI} Sale {'started' if until else 'stopped'}.")
+
+    async def week(self, interaction):
+        await interaction.response.defer()
+        if not self.confirm_week:
+            await self.redraw(interaction, "New week replaces **all** stock with random amounts, "
+                                           "moves to the next duo and starts a sale.", True)
+            return
+        await new_week(self.guild_id)
+        await self.publish(interaction, f"{TICK_EMOJI} New week started.")
+
+
+@client.tree.command(name="restock", description="Open the shop's restock panel (owner only)")
 @app_commands.guild_only()
-@app_commands.describe(amount="Stock for every item. Leave empty for random amounts.")
-async def restock(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 99] = None):
+async def restock(interaction: discord.Interaction):
     if not is_owner(interaction.user.id):
         await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
-    guild_id = str(interaction.guild_id)
     try:
-        now = int(time.time())
-        await settings.update_one({"guildId": guild_id}, {"$set": {"restocked_at": now}}, upsert=True)
-        restocked_at[guild_id] = period = now
-        for index in range(len(ITEMS)):
-            await stock.update_one(
-                {"guildId": guild_id, "period": period, "item": index},
-                {"$set": {"left": amount or random.randint(1, MAX_STOCK)}}, upsert=True)
-        await next_number(guild_id, "shift")  # move on to the next duo
+        view = await RestockView.build(interaction.guild_id)
     except Exception as error:
         print("Restock failed:", error)
-        await interaction.followup.send("Restock failed. Please try again.", ephemeral=True)
+        await interaction.followup.send("I couldn't open the restock panel. Please try again.", ephemeral=True)
         return
-    await post_panel(interaction.guild, force=True)
-    await refresh_panels(guild_id)  # panels posted elsewhere with /paste
-    await run_autopay(guild_id)  # anyone waiting for stock gets theirs
-    await interaction.followup.send("Restocked with a new duo. The sale is on for 24 hours, "
-                                    f"and the next restock is <t:{next_reset(period)}:F>.", ephemeral=True)
+    await interaction.followup.send(view=view, ephemeral=True)
 
 
 def line():
@@ -2643,6 +3489,9 @@ async def use_backup(interaction: discord.Interaction, user: discord.User):
 async def reset_rc_command(interaction: discord.Interaction, user: discord.User = None, everyone: bool = False):
     if not is_owner(interaction.user.id):
         await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
+        return
+    if use_api():
+        await interaction.response.send_message(NOT_WITH_API, ephemeral=True)
         return
     if (user is None) != everyone:  # exactly one of the two
         await interaction.response.send_message("Pick a user, or set everyone to True (not both).", ephemeral=True)
