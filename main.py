@@ -415,8 +415,7 @@ LOG_CATEGORY = "Merchant Logs"
 LOG_CHANNELS = {
     "purchase": "purchase-logs",
     "redeem": "redeem-logs",
-    "ticket_open": "ticket-open-logs",
-    "ticket_delete": "ticket-delete-logs",
+    "ticket": "ticket-logs",
     "gift_trade": "gift-trade-logs",
 }
 TICKET_CATEGORY = "Ticket #"  # "Ticket #1", then "Ticket #2" once 50 tickets are open
@@ -639,7 +638,7 @@ async def open_ticket(guild, member, row):
         log = ticket_log(number, "Opened", who(member), str(member.id), row["item"],
                          row.get("order", ""), now, channel.mention, f"**Opened by:** {member.mention}",
                          footer="Waiting for staff")
-        await (await log_channel(guild, "ticket_open")).send(view=log)
+        await (await log_channel(guild, "ticket")).send(view=log)
     except Exception as error:
         print("Ticket log failed:", error)
     return channel
@@ -655,7 +654,7 @@ async def log_ticket_delete(guild, ticket, deleted_by):
             f"**Deleted by:** {deleted_by}",
             extra=f"\n**Deleted:** {stamp(now)}\n**Duration:** `{duration(ticket['createdAt'], now)}`",
             footer=f"ticket-{ticket['number']:03} removed")
-        await (await log_channel(guild, "ticket_delete")).send(view=log)
+        await (await log_channel(guild, "ticket")).send(view=log)
     except Exception as error:
         print("Ticket log failed:", error)
 
@@ -727,6 +726,7 @@ class Merchant(discord.Client):
         # the bot never pings anyone
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.tree = GuardedTree(self)
+        self.reposted = set()
 
     async def setup_hook(self):
         await connect(os.environ["MONGODB_URI"])  # database before commands
@@ -765,12 +765,31 @@ class Merchant(discord.Client):
         print(f"Logged in as {self.user}")
         for guild in self.guilds:
             await setup_server(guild)
+            if guild.id not in self.reposted:  # on_ready also runs after reconnects
+                self.reposted.add(guild.id)
+                await post_panel(guild, force=True)
 
     async def on_guild_join(self, guild):
         await setup_server(guild)
+        self.reposted.add(guild.id)
+        await post_panel(guild, force=True)
+
+    # If someone deletes the store panel, put it back
+    async def on_raw_message_delete(self, payload):
+        if await panels.find_one({"messageId": payload.message_id}) is None:
+            return
+        guild = self.get_guild(payload.guild_id)
+        if guild and payload.channel_id == (await store_channel(guild)).id:
+            await panels.delete_one({"messageId": payload.message_id})
+            await post_panel(guild)
 
     # A ticket channel deleted by hand is still logged
     async def on_guild_channel_delete(self, channel):
+        saved = await settings.find_one({"guildId": str(channel.guild.id)}) or {}
+        if channel.id == saved.get("store_channel"):
+            await panels.delete_many({"channelId": channel.id})
+            await post_panel(channel.guild)
+            return
         ticket = await close_ticket(channel.id)
         if ticket:
             await log_ticket_delete(channel.guild, ticket, "Removed by hand in Discord")
@@ -1663,8 +1682,53 @@ class StorePolicy(discord.ui.DynamicItem[discord.ui.Button], template=r"store:po
         await interaction.response.send_message(view=card(text(POLICY)), ephemeral=True)
 
 
+STORE_CHANNEL = "raid-store"
+
+
+async def store_channel(guild):
+    """The store's own channel. Members can read it, only the bot writes in it."""
+    async with setup_lock:
+        key = {"guildId": str(guild.id)}
+        saved = await settings.find_one(key) or {}
+        channel = guild.get_channel(saved.get("store_channel", 0))
+        if channel is None:
+            channel = discord.utils.get(guild.text_channels, name=STORE_CHANNEL)
+            if channel is None:
+                channel = await guild.create_text_channel(STORE_CHANNEL, overwrites={
+                    guild.default_role: discord.PermissionOverwrite(view_channel=True, send_messages=False),
+                    guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True)})
+            await settings.update_one(key, {"$set": {"store_channel": channel.id}}, upsert=True)
+        return channel
+
+
+async def post_panel(guild, force=False):
+    """Posts a fresh panel in the store channel and removes the old one.
+    Without force, only when this week's panel isn't there yet."""
+    try:
+        channel = await store_channel(guild)
+        async with panel_lock:
+            period, sale = store_period(), is_sale()
+            old = [row async for row in panels.find({"channelId": channel.id})]
+            if not force and any(row.get("period") == period for row in old):
+                return
+            view, files = await store_panel(guild.id, period, sale)
+            message = await channel.send(view=view, files=files)
+            await panels.insert_one({"guildId": str(guild.id), "channelId": channel.id, "messageId": message.id,
+                                     "period": period, "sale": sale, "layout": PANEL_LAYOUT})
+            for row in old:  # forget it first, so deleting it doesn't count as "removed by hand"
+                await panels.delete_one({"_id": row["_id"]})
+                try:
+                    await channel.get_partial_message(row["messageId"]).delete()
+                except discord.NotFound:
+                    pass
+    except Exception as error:
+        print(f"Couldn't post the store in {guild.name}:", error)
+
+
 @tasks.loop(seconds=60)
 async def rotate_store():
+    for guild in client.guilds:  # new week, or the panel is missing
+        await post_panel(guild)
     try:
         await refresh_panels()
     except Exception as error:
@@ -1682,6 +1746,8 @@ async def before_rotate():
 @tasks.loop(time=clock(0, 0, tzinfo=STORE_TZ))
 async def midnight_restock():
     await asyncio.sleep(1)  # make sure the new day has started
+    for guild in client.guilds:
+        await post_panel(guild)
     try:
         await refresh_panels()
     except Exception as error:
@@ -1821,7 +1887,8 @@ async def restock(interaction: discord.Interaction, amount: app_commands.Range[i
         print("Restock failed:", error)
         await interaction.followup.send("Restock failed. Please try again.", ephemeral=True)
         return
-    await refresh_panels(guild_id)
+    await post_panel(interaction.guild, force=True)
+    await refresh_panels(guild_id)  # panels posted elsewhere with /paste
     await run_autopay(guild_id)  # anyone waiting for stock gets theirs
     await interaction.followup.send("The shop has been restocked with a new duo.", ephemeral=True)
 
