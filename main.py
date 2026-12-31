@@ -11,6 +11,7 @@ from datetime import time as clock
 from pathlib import Path
 
 import discord
+import psutil
 from discord import app_commands
 from discord.ext import tasks
 from dotenv import load_dotenv
@@ -29,10 +30,12 @@ settings = None
 counters = None
 autopay = None
 tickets = None
+database = blacklist = daily = None
+STARTED = time.time()
 
 
 async def connect(uri):
-    global balances, logs, purchases, panels, stock, settings, counters, autopay, tickets, social_offers, social_blacklist
+    global balances, logs, purchases, panels, stock, settings, counters, autopay, tickets, database, blacklist, daily
     client = AsyncMongoClient(uri)
     await client.admin.command("ping")
     database = client["merchant"]
@@ -45,8 +48,12 @@ async def connect(uri):
     counters = database["counters"]  # log numbers: #001, #002...
     autopay = database["autopay"]  # items waiting to be bought automatically
     tickets = database["tickets"]
-    social_offers = database["social_offers"]
-    social_blacklist = database["social_blacklist"]
+    blacklist = database["blacklist"]
+    daily = database["daily"]  # gifts and trades used per person per day
+    await blacklist.create_index([("guildId", 1), ("userId", 1)], unique=True)
+    await daily.create_index([("guildId", 1), ("userId", 1), ("day", 1)], unique=True)
+    # a trade cut off by a restart must not leave items locked
+    await purchases.update_many({"held": True}, {"$set": {"redeemed": False}, "$unset": {"held": ""}})
     await autopay.create_index([("guildId", 1), ("userId", 1), ("item", 1)], unique=True)
     await stock.create_index([("guildId", 1), ("period", 1), ("item", 1)], unique=True)
     # One balance per person per server, never duplicates
@@ -244,6 +251,33 @@ def notice(title, body, color=None):
     return card(text(f"### {title}\n{body}"), color=color)
 
 
+# ==================== blacklist
+BLACKLIST_MESSAGE = "Tch, you got blacklisted. Ask the developer for removing. good luck with that tho."
+
+
+async def is_blacklisted(guild_id, user_id):
+    return await blacklist.find_one({"guildId": str(guild_id), "userId": str(user_id)}) is not None
+
+
+async def allowed(interaction):
+    """False (after telling them) if this person is blacklisted."""
+    if interaction.guild_id and await is_blacklisted(interaction.guild_id, interaction.user.id):
+        await interaction.response.send_message(BLACKLIST_MESSAGE, ephemeral=True)
+        return False
+    return True
+
+
+# Every view with buttons uses this, so old buttons are blocked too
+class GuardedView(discord.ui.LayoutView):
+    async def interaction_check(self, interaction):
+        return await allowed(interaction)
+
+
+class GuardedTree(app_commands.CommandTree):
+    async def interaction_check(self, interaction):
+        return await allowed(interaction)
+
+
 # Returns the card explaining why this can't be sent, or None if it can
 def problem(balance, sent, infinite, amount):
     if infinite:
@@ -261,7 +295,7 @@ def problem(balance, sent, infinite, amount):
     return None
 
 
-class ConfirmView(discord.ui.LayoutView):
+class ConfirmView(GuardedView):
     def __init__(self, guild_id, sender, target, amount, balance, sent, infinite):
         super().__init__(timeout=30)
         self.guild_id, self.sender, self.target, self.amount = guild_id, sender, target, amount
@@ -296,6 +330,8 @@ class ConfirmView(discord.ui.LayoutView):
             accent_colour=discord.Colour.gold()))
 
     async def interaction_check(self, interaction):
+        if not await allowed(interaction):
+            return False
         if interaction.user.id != self.sender.id:
             await interaction.response.send_message("❌ This isn't your transfer.", ephemeral=True)
             return False
@@ -380,6 +416,7 @@ LOG_CHANNELS = {
     "redeem": "redeem-logs",
     "ticket_open": "ticket-open-logs",
     "ticket_delete": "ticket-delete-logs",
+    "gift_trade": "gift-trade-logs",
 }
 TICKET_CATEGORY = "Ticket #"  # "Ticket #1", then "Ticket #2" once 50 tickets are open
 VIP_ROLE = "VIP"
@@ -640,6 +677,9 @@ class TicketDelete(discord.ui.DynamicItem[discord.ui.Button], template=r"ticket:
     async def from_custom_id(cls, interaction, item, match, /):
         return cls()
 
+    async def interaction_check(self, interaction):
+        return await allowed(interaction)
+
     async def callback(self, interaction):
         if not is_staff(interaction):
             await interaction.response.send_message("Only staff can delete tickets.", ephemeral=True)
@@ -647,7 +687,7 @@ class TicketDelete(discord.ui.DynamicItem[discord.ui.Button], template=r"ticket:
         await interaction.response.send_message(view=TicketDeleteConfirm(), ephemeral=True)
 
 
-class TicketDeleteConfirm(discord.ui.LayoutView):
+class TicketDeleteConfirm(GuardedView):
     def __init__(self):
         super().__init__(timeout=60)
         yes = discord.ui.Button(label="Delete", style=discord.ButtonStyle.danger)
@@ -685,16 +725,15 @@ class Merchant(discord.Client):
         intents.message_content = True
         # the bot never pings anyone
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
-        self.tree = app_commands.CommandTree(self)
+        self.tree = GuardedTree(self)
 
     async def setup_hook(self):
         await connect(os.environ["MONGODB_URI"])  # database before commands
         await repair_empty_stock()
         await self.load_emojis()
-        self.add_dynamic_items(StoreBuy, StoreAutopay, StorePolicy, TicketDelete, TradeDecision)  # panel buttons keep working after a restart
+        self.add_dynamic_items(StoreBuy, StoreAutopay, StorePolicy, TicketDelete)  # panel buttons keep working after a restart
         rotate_store.start()
         midnight_restock.start()
-        expire_trades.start()
         await self.tree.sync()
 
     # The emojis belong to the bot itself, so they work in every server
@@ -738,11 +777,18 @@ class Merchant(discord.Client):
     async def on_message(self, message):
         if message.author.bot or not message.guild:
             return
-        if message.content.strip().casefold() in {"!guide", "?guide", "!commands", "?commands", "!help", "?help", "m guide", "m commands"}:
-            await message.reply(view=card(text(GUIDE)), mention_author=False)
-            return
+        fun = message.content.strip().lower()
         command = parse_text(message.content)
-        if not command:
+        if not command and fun not in ("!guide", "?guide", "!piro-help"):
+            return
+        if await is_blacklisted(message.guild.id, message.author.id):
+            await message.reply(BLACKLIST_MESSAGE, mention_author=False)
+            return
+        if fun == "!piro-help":
+            await message.reply(random.choice(PIRO_LINES), mention_author=False)
+            return
+        if fun in ("!guide", "?guide"):
+            await message.reply(view=card(text(GUIDE)), mention_author=False)
             return
         action, target_id, amount = command
 
@@ -1058,6 +1104,9 @@ class QuantityModal(discord.ui.Modal):
         self.quantity = discord.ui.TextInput(label="Quantity", placeholder="Enter a number", default="1", max_length=2)
         self.add_item(self.quantity)
 
+    async def interaction_check(self, interaction):
+        return await allowed(interaction)
+
     async def on_submit(self, interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await offer(interaction, self.index, self.period, self.quantity.value.strip())
@@ -1095,8 +1144,6 @@ async def offer(interaction, index, period, typed):
 
 async def purchase(guild_id, user_id, index, quantity, period, price):
     """Returns (status, receipt). Status is "ok", "expired", "price", "stock" or "poor"."""
-    if await is_blacklisted(guild_id, user_id):
-        return "blocked", None
     if period != store_period():
         return "expired", None
     if price != price_of(index, is_sale()):  # the sale ended while they were deciding
@@ -1164,59 +1211,71 @@ async def extra_backups(guild_id, user_id):
     return row.get("extraBackups", 0)
 
 
-class InventoryView(discord.ui.LayoutView):
-    """Private inventory with redemption, gift, trade and waiting autopays."""
+class InventoryView(GuardedView):
+    """Your own items (use, gift or trade), and your autopays."""
+
+    PER_PAGE = 5  # Discord limits how many buttons one card can hold
+
     def __init__(self, user_id, owned, waiting, backups, page=0):
         super().__init__(timeout=180)
-        self.user_id, self.owned = user_id, owned
-        self.waiting, self.backups = waiting, backups
-        ordered = sorted(owned, key=lambda n: (n not in DIRECT_ITEMS, n))
-        pages = max(1, (len(ordered) + 2) // 3)
-        self.page = max(0, min(page, pages - 1))
-        intro = "Press a button to use an item." if owned else "Nothing here yet. Buy something from the store."
+        self.user_id = user_id
+        self.data = (owned, waiting, backups)
+        intro = "Use, gift or trade your items." if owned else "Nothing here yet. Buy something from the store."
         if backups:
             intro += f"\n**Extra backup requests ready:** {backups}"
-        c = discord.ui.Container(text(f"### {INVENTORY_EMOJI} Your Inventory\n{intro}"))
-        for name in ordered[self.page * 3:self.page * 3 + 3]:
+        parts = [text(f"### {INVENTORY_EMOJI} Your Inventory\n{intro}")]
+
+        if owned:
+            parts.append(discord.ui.Separator())
+        known = [name for name, _, _ in ITEMS]
+        names = sorted(owned, key=lambda n: (n not in DIRECT_ITEMS, n))
+        pages = max(1, -(-len(names) // self.PER_PAGE))
+        page = min(page, pages - 1)
+        for name in names[page * self.PER_PAGE:(page + 1) * self.PER_PAGE]:
             direct = name in DIRECT_ITEMS
-            use = discord.ui.Button(label="Redeem" if direct else "Open Ticket",
+            use = discord.ui.Button(
+                label="Redeem" if direct else "Open Ticket",
                 style=discord.ButtonStyle.success if direct else discord.ButtonStyle.primary,
-                disabled=name not in ITEM_INDEX)
+                disabled=name not in known)
             use.callback = self.picker(name)
-            c.add_item(discord.ui.Separator())
-            how = "Delivered instantly" if direct else "Staff deliver it in a ticket"
-            c.add_item(discord.ui.Section(text(f"**{name}** × {owned[name]}\n-# {how}"), accessory=use))
-            if name in ITEM_INDEX:
-                gift = discord.ui.Button(label="Gift", style=discord.ButtonStyle.secondary)
-                trade = discord.ui.Button(label="Trade", style=discord.ButtonStyle.primary)
-                async def gift_click(interaction, item=name):
-                    await interaction.response.send_modal(SocialModal(item, "gift"))
-                async def trade_click(interaction, item=name):
-                    await interaction.response.send_modal(SocialModal(item, "trade"))
-                gift.callback, trade.callback = gift_click, trade_click
-                c.add_item(discord.ui.ActionRow(gift, trade))
+            buttons = [use]
+            if name not in NO_TRANSFER:
+                for label, view in (("Gift", GiftView), ("Trade", TradeView)):
+                    button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary)
+                    button.callback = self.opener(view, name)
+                    buttons.append(button)
+            parts += [text(f"**{name}** × {owned[name]}"), discord.ui.ActionRow(*buttons)]
+
         if pages > 1:
-            prev = discord.ui.Button(label="Previous", disabled=self.page == 0)
-            nxt = discord.ui.Button(label="Next", disabled=self.page == pages - 1)
-            async def previous(interaction):
-                await interaction.response.edit_message(view=InventoryView(user_id, owned, waiting, backups, self.page - 1))
-            async def following(interaction):
-                await interaction.response.edit_message(view=InventoryView(user_id, owned, waiting, backups, self.page + 1))
-            prev.callback, nxt.callback = previous, following
-            c.add_item(text(f"-# Page {self.page + 1}/{pages}"))
-            c.add_item(discord.ui.ActionRow(prev, nxt))
+            turns = []
+            for label, target in (("Previous", page - 1), ("Next", page + 1)):
+                button = discord.ui.Button(label=label, disabled=not 0 <= target < pages)
+                button.callback = self.turn(target)
+                turns.append(button)
+            parts.append(discord.ui.ActionRow(*turns))
+
         if waiting:
             lines = "\n".join(f"**{ITEMS[i][0]}** · `{ITEMS[i][1]} RC`" for i in waiting)
-            self.menu = discord.ui.Select(placeholder="Turn off an autopay...", options=[
-                discord.SelectOption(label=ITEMS[i][0], value=str(i)) for i in waiting])
+            self.menu = discord.ui.Select(
+                placeholder="Turn off an autopay...",
+                options=[discord.SelectOption(label=ITEMS[i][0], value=str(i)) for i in waiting])
             self.menu.callback = self.stop_autopay
-            c.add_item(discord.ui.Separator())
-            c.add_item(text(f"**Waiting for autopay**\n{lines}"))
-            c.add_item(discord.ui.ActionRow(self.menu))
-        self.add_item(c)
+            parts += [discord.ui.Separator(), text(f"**⏳ Waiting for autopay**\n{lines}"),
+                      discord.ui.ActionRow(self.menu)]
+        self.add_item(discord.ui.Container(*parts))
+
+    def opener(self, view, name):
+        async def open_view(interaction):
+            await interaction.response.send_message(view=view(self.user_id, name), ephemeral=True)
+        return open_view
+
+    def turn(self, page):
+        async def go(interaction):
+            await interaction.response.edit_message(view=InventoryView(self.user_id, *self.data, page=page))
+        return go
 
     async def interaction_check(self, interaction):
-        return interaction.user.id == self.user_id
+        return await allowed(interaction) and interaction.user.id == self.user_id
 
     def picker(self, name):
         async def pick(interaction):
@@ -1230,13 +1289,9 @@ class InventoryView(discord.ui.LayoutView):
             view=notice("Autopay Off", f"**{ITEMS[index][0]}** will not be bought automatically."), ephemeral=True)
 
 
-
-
 async def use_item(interaction, name):
     """Delivers or tickets one item. Returns the text to show."""
     guild, member = interaction.guild, interaction.user
-    if await is_blacklisted(guild.id, member.id):
-        return "You are blacklisted from the store."
     role = None
     if name == "VIP Access":
         role = await vip_role(guild)
@@ -1264,7 +1319,7 @@ async def use_item(interaction, name):
     return result
 
 
-class RedeemConfirm(discord.ui.LayoutView):
+class RedeemConfirm(GuardedView):
     def __init__(self, user_id, name):
         super().__init__(timeout=60)
         self.user_id, self.name, self.done = user_id, name, False
@@ -1313,8 +1368,6 @@ async def buy_waiting(guild_id, user_id=None):
     bought = False
     for order in orders:
         index, buyer = order["item"], int(order["userId"])
-        if await is_blacklisted(guild_id, buyer):
-            continue
         period, price = store_period(), price_of(order["item"], is_sale())
         if price > order["maxPrice"]:
             continue
@@ -1358,7 +1411,7 @@ async def run_autopay(guild_id, user_id=None):
         print("Autopay failed:", error)
 
 
-class AutopayConfirm(discord.ui.LayoutView):
+class AutopayConfirm(GuardedView):
     """Step 1 asks, step 2 asks again. Nothing is saved before the second yes."""
 
     def __init__(self, user_id, index, step=1):
@@ -1388,8 +1441,6 @@ class AutopayConfirm(discord.ui.LayoutView):
             await interaction.response.edit_message(view=AutopayConfirm(self.user_id, self.index, step=2))
             return
         await interaction.response.defer()
-        if await is_blacklisted(interaction.guild_id, self.user_id):
-            return await interaction.edit_original_response(view=notice("Autopay Unavailable", "You are blacklisted from the store."))
         name, price, _ = ITEMS[self.index]
         key = {"guildId": str(interaction.guild_id), "userId": str(self.user_id), "item": self.index}
         try:
@@ -1430,6 +1481,9 @@ class StoreAutopay(discord.ui.DynamicItem[discord.ui.Button], template=r"store:a
     async def from_custom_id(cls, interaction, item, match, /):
         return cls(int(match["item"]))
 
+    async def interaction_check(self, interaction):
+        return await allowed(interaction)
+
     async def callback(self, interaction):
         name = ITEMS[self.index][0]
         if await autopay.find_one({"guildId": str(interaction.guild_id), "userId": str(interaction.user.id),
@@ -1442,7 +1496,7 @@ class StoreAutopay(discord.ui.DynamicItem[discord.ui.Button], template=r"store:a
             view=AutopayConfirm(interaction.user.id, self.index), ephemeral=True)
 
 
-class BuyConfirm(discord.ui.LayoutView):
+class BuyConfirm(GuardedView):
     def __init__(self, user_id, index, period, quantity, balance, left, price):
         super().__init__(timeout=60)
         self.user_id, self.index, self.done = user_id, index, False
@@ -1474,8 +1528,7 @@ class BuyConfirm(discord.ui.LayoutView):
             reason = {"expired": "The shop reset. No RC was taken.",
                       "price": "The price changed. No RC was taken, press Buy again.",
                       "stock": f"Not enough **{name}** left. No RC was taken.",
-                      "poor": "You don't have enough RC.",
-                      "blocked": "You are blacklisted from the store."}[status]
+                      "poor": "You don't have enough RC."}[status]
             await interaction.edit_original_response(view=notice("Purchase Failed", reason))
             return
         await interaction.edit_original_response(view=notice(
@@ -1506,6 +1559,9 @@ class StoreBuy(discord.ui.DynamicItem[discord.ui.Button], template=r"store:buy:(
     async def from_custom_id(cls, interaction, item, match, /):
         return cls(int(match["item"]), int(match["period"]))
 
+    async def interaction_check(self, interaction):
+        return await allowed(interaction)
+
     async def callback(self, interaction):
         if self.period != store_period():
             await interaction.response.send_message("The shop just reset. Try again in a minute.", ephemeral=True)
@@ -1521,6 +1577,9 @@ class StorePolicy(discord.ui.DynamicItem[discord.ui.Button], template=r"store:po
     @classmethod
     async def from_custom_id(cls, interaction, item, match, /):
         return cls()
+
+    async def interaction_check(self, interaction):
+        return await allowed(interaction)
 
     async def callback(self, interaction):
         await interaction.response.send_message(view=card(text(POLICY)), ephemeral=True)
@@ -1589,6 +1648,351 @@ async def inventory(interaction: discord.Interaction):
     await interaction.followup.send(view=view, ephemeral=True)
 
 
+# ==================== gifting and trading
+GIFTS_PER_DAY = 5
+TRADES_PER_DAY = 3
+NO_TRANSFER = set(STAFF_ROLES)  # staff powers can't be passed around
+
+
+def owner_key(guild_id, user_id):
+    return {"guildId": str(guild_id), "userId": str(user_id)}
+
+
+async def use_limit(guild_id, user_id, kind, limit):
+    """Counts one gift or trade. False if today's limit is already used (India time)."""
+    key = {**owner_key(guild_id, user_id), "day": datetime.now(STORE_TZ).date().isoformat()}
+    await daily.update_one(key, {"$setOnInsert": {"gifts": 0, "trades": 0}}, upsert=True)
+    return await daily.find_one_and_update({**key, kind: {"$lt": limit}}, {"$inc": {kind: 1}}) is not None
+
+
+async def refund_limit(guild_id, user_id, kind):
+    key = {**owner_key(guild_id, user_id), "day": datetime.now(STORE_TZ).date().isoformat()}
+    await daily.update_one({**key, kind: {"$gt": 0}}, {"$inc": {kind: -1}})
+
+
+async def hold(guild_id, user_id, name):
+    """Locks one unused item so it can't be redeemed or sent twice."""
+    return await purchases.find_one_and_update(
+        {**owner_key(guild_id, user_id), "item": name, "redeemed": {"$ne": True}},
+        {"$set": {"redeemed": True, "held": True}})
+
+
+async def release(row, new_owner=None):
+    change = {"redeemed": False}
+    if new_owner:
+        change["userId"] = str(new_owner)
+    await purchases.update_one({"_id": row["_id"]}, {"$set": change, "$unset": {"held": ""}})
+
+
+async def gift(guild_id, sender_id, target_id, name):
+    """Returns "ok", "limit" or "gone"."""
+    if not await use_limit(guild_id, sender_id, "gifts", GIFTS_PER_DAY):
+        return "limit"
+    row = await hold(guild_id, sender_id, name)
+    if not row:
+        await refund_limit(guild_id, sender_id, "gifts")
+        return "gone"
+    await release(row, target_id)
+    return "ok"
+
+
+async def trade(guild_id, a_id, a_item, b_id, b_item):
+    """Swaps one item each. Both move or neither does."""
+    counted, held = [], []
+    try:
+        for user_id in (a_id, b_id):
+            if not await use_limit(guild_id, user_id, "trades", TRADES_PER_DAY):
+                return "limit"
+            counted.append(user_id)
+        for user_id, name in ((a_id, a_item), (b_id, b_item)):
+            row = await hold(guild_id, user_id, name)
+            if not row:
+                return "gone"
+            held.append(row)
+        await release(held[0], b_id)
+        await release(held[1], a_id)
+        held, counted = [], []  # done, nothing to undo
+        return "ok"
+    finally:
+        for row in held:
+            await release(row)
+        for user_id in counted:
+            await refund_limit(guild_id, user_id, "trades")
+
+
+async def log_transfer(guild, title, body):
+    try:
+        log = log_card(title, body, f"**Time:** {stamp(datetime.now(timezone.utc))}", footer="Raid Store")
+        await (await log_channel(guild, "gift_trade")).send(view=log)
+    except Exception as error:
+        print("Gift/trade log failed:", error)
+
+
+async def cannot_receive(interaction, member):
+    if member.bot or member.id == interaction.user.id:
+        return "Pick another member, not yourself or a bot."
+    if await is_blacklisted(interaction.guild_id, member.id):
+        return "That member is blacklisted."
+    return None
+
+
+class OwnedView(GuardedView):
+    """A private step that only its owner can press, and only once."""
+
+    def __init__(self, user_id, timeout=60):
+        super().__init__(timeout=timeout)
+        self.user_id, self.done = user_id, False
+
+    async def interaction_check(self, interaction):
+        return await allowed(interaction) and interaction.user.id == self.user_id
+
+    def button(self, label, callback, style=discord.ButtonStyle.secondary):
+        button = discord.ui.Button(label=label, style=style)
+        button.callback = callback
+        return button
+
+    async def cancel(self, interaction):
+        self.done = True
+        self.stop()
+        await interaction.response.edit_message(view=notice("Cancelled", "Nothing was sent."))
+
+
+class GiftView(OwnedView):
+    def __init__(self, user_id, name):
+        super().__init__(user_id)
+        self.name, self.target = name, None
+        self.menu = discord.ui.UserSelect(placeholder="Who gets it?")
+        self.menu.callback = self.choose
+        self.add_item(discord.ui.Container(
+            text(f"### Gift {name}\nThis cannot be undone."),
+            discord.ui.ActionRow(self.menu),
+            discord.ui.ActionRow(self.button("Send gift", self.send, discord.ButtonStyle.success),
+                                 self.button("Cancel", self.cancel))))
+
+    async def choose(self, interaction):
+        self.target = self.menu.values[0]
+        await interaction.response.defer()
+
+    async def send(self, interaction):
+        if self.done:
+            return
+        error = "Pick a member first." if not self.target else await cannot_receive(interaction, self.target)
+        if error:
+            await interaction.response.send_message(error, ephemeral=True)
+            return
+        self.done = True
+        self.stop()
+        await interaction.response.defer()
+        status = await gift(interaction.guild_id, self.user_id, self.target.id, self.name)
+        result = {"ok": f"**{self.name}** was sent to {self.target.mention}.",
+                  "limit": f"You used all {GIFTS_PER_DAY} gifts today. Resets at midnight India time.",
+                  "gone": f"You have no **{self.name}** left."}[status]
+        await interaction.edit_original_response(view=notice("Gift", result))
+        if status == "ok":
+            await log_transfer(interaction.guild, "Gift",
+                               f"**From:** <@{self.user_id}>\n**To:** {self.target.mention}\n**Item:** {self.name}")
+
+
+class TradeView(OwnedView):
+    """Step 1: pick a member. Step 2: pick what you want from them."""
+
+    def __init__(self, user_id, name):
+        super().__init__(user_id)
+        self.name, self.target, self.want = name, None, None
+        self.people = discord.ui.UserSelect(placeholder="Trade with who?")
+        self.people.callback = self.choose_member
+        self.add_item(discord.ui.Container(
+            text(f"### Trade {name}"), discord.ui.ActionRow(self.people),
+            discord.ui.ActionRow(self.button("Cancel", self.cancel))))
+
+    async def choose_member(self, interaction):
+        target = self.people.values[0]
+        error = await cannot_receive(interaction, target)
+        owned = {} if error else await get_inventory(interaction.guild_id, target.id)
+        names = [n for n in owned if n not in NO_TRANSFER and n != self.name][:25]
+        if not names:
+            await interaction.response.send_message(
+                error or "They have nothing you can trade for.", ephemeral=True)
+            return
+        self.target = target
+        self.items = discord.ui.Select(
+            placeholder="What do you want?", options=[discord.SelectOption(label=n) for n in names])
+        self.items.callback = self.choose_item
+        self.clear_items()
+        self.add_item(discord.ui.Container(
+            text(f"### Trade {self.name} with {target.mention}"), discord.ui.ActionRow(self.items),
+            discord.ui.ActionRow(self.button("Send offer", self.send, discord.ButtonStyle.success),
+                                 self.button("Cancel", self.cancel))))
+        await interaction.response.edit_message(view=self)
+
+    async def choose_item(self, interaction):
+        self.want = self.items.values[0]
+        await interaction.response.defer()
+
+    async def send(self, interaction):
+        if self.done:
+            return
+        if not self.want:
+            await interaction.response.send_message("Pick an item first.", ephemeral=True)
+            return
+        self.done = True
+        self.stop()
+        await interaction.response.defer()
+        offer_view = TradeOffer(self.user_id, self.name, self.target.id, self.want)
+        try:
+            offer_view.message = await interaction.channel.send(
+                view=offer_view, allowed_mentions=discord.AllowedMentions(users=[self.target]))
+            result = "Offer posted. It expires in 5 minutes."
+        except discord.HTTPException:
+            result = "I can't send messages in this channel."
+        await interaction.edit_original_response(view=notice("Trade", result))
+
+
+class TradeOffer(OwnedView):
+    """The public card. Only the person being asked can answer."""
+
+    def __init__(self, sender_id, give, target_id, want):
+        super().__init__(target_id, timeout=300)
+        self.sender_id, self.give, self.want, self.message = sender_id, give, want, None
+        self.add_item(discord.ui.Container(
+            text(f"### Trade offer\n<@{sender_id}> gives **1 × {give}**\n<@{target_id}> gives **1 × {want}**"),
+            discord.ui.ActionRow(self.button("Accept", self.accept, discord.ButtonStyle.success),
+                                 self.button("Decline", self.decline, discord.ButtonStyle.danger))))
+
+    async def accept(self, interaction):
+        if self.done:
+            return
+        self.done = True
+        self.stop()
+        await interaction.response.defer()
+        if await is_blacklisted(interaction.guild_id, self.sender_id):
+            status = "blocked"
+        else:
+            status = await trade(interaction.guild_id, self.sender_id, self.give, self.user_id, self.want)
+        result = {"ok": f"<@{self.sender_id}> got **{self.want}** and <@{self.user_id}> got **{self.give}**.",
+                  "limit": f"One of you used all {TRADES_PER_DAY} trades today.",
+                  "gone": "One of the items is no longer available.",
+                  "blocked": "The sender is blacklisted."}[status]
+        await interaction.edit_original_response(view=notice("Trade", result))
+        if status == "ok":
+            await log_transfer(interaction.guild, "Trade", result)
+
+    async def decline(self, interaction):
+        self.done = True
+        self.stop()
+        await interaction.response.edit_message(view=notice("Trade", "Offer declined."))
+
+    async def on_timeout(self):
+        if self.message and not self.done:
+            try:
+                await self.message.edit(view=notice("Trade", "Offer expired."))
+            except discord.HTTPException:
+                pass
+
+
+# ==================== blacklist commands
+blacklist_group = app_commands.Group(name="blacklist", description="Block members (owner only)", guild_only=True)
+remove_group = app_commands.Group(name="remove", description="Remove things (owner only)", guild_only=True)
+
+
+@blacklist_group.command(name="add", description="Stop a member from using Merchant")
+async def blacklist_add(interaction: discord.Interaction, user: discord.User):
+    if not is_owner(interaction.user.id) or is_owner(user.id):
+        await interaction.response.send_message(
+            "Only the owner can do that, and owners can't be blacklisted.", ephemeral=True)
+        return
+    key = owner_key(interaction.guild_id, user.id)
+    await blacklist.update_one(key, {"$set": {"at": datetime.now(timezone.utc)}}, upsert=True)
+    await autopay.delete_many(key)  # no automatic buying either
+    await interaction.response.send_message(f"{user.mention} is now blacklisted.", ephemeral=True)
+
+
+@remove_group.command(name="blacklist", description="Let a blacklisted member use Merchant again")
+async def blacklist_remove(interaction: discord.Interaction, user: discord.User):
+    if not is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+        return
+    result = await blacklist.delete_one(owner_key(interaction.guild_id, user.id))
+    reply = "was removed from the blacklist." if result.deleted_count else "was not blacklisted."
+    await interaction.response.send_message(f"{user.mention} {reply}", ephemeral=True)
+
+
+client.tree.add_command(blacklist_group)
+client.tree.add_command(remove_group)
+
+
+# ==================== guide, piro-help, ping, say
+GUIDE = """### Merchant Guide
+`m bal` or `/balance` - see your Raid Coins
+`m give @user 10` - send Raid Coins
+`/inventory` - use, gift or trade your items
+Buy from the store panel with the **Buy** button.
+You get 5 gifts and 3 trades per day."""
+
+PIRO_LINES = [
+    "Help is on the way. Estimated arrival: never.",
+    "Have you tried being better at this?",
+    "Piro read your request and chose peace.",
+    "Error 404: your skills were not found.",
+    "I asked a potato for advice. It said you are on your own.",
+    "Your help ticket has been safely placed in the bin.",
+    "Step one: cry. Step two: there is no step two.",
+    "Even the tutorial gave up on you.",
+    "Piro is busy. A very important nap is in progress.",
+    "Turn yourself off and on again.",
+    "The answer was inside you all along. Sadly it was wrong.",
+    "You typed that with such confidence. Adorable.",
+]
+
+
+@client.tree.command(name="ping", description="Show the bot's status")
+async def ping(interaction: discord.Interaction):
+    await interaction.response.defer()
+    process = psutil.Process()
+    ram = process.memory_info().rss / 1024 ** 2
+    cpu = await asyncio.to_thread(process.cpu_percent, 0.5)
+    size = (await database.command("dbStats"))["dataSize"] / 1024 ** 2
+    seconds = int(time.time() - STARTED)
+    uptime = f"{seconds // 3600}h {seconds % 3600 // 60}m {seconds % 60}s"
+    members = sum(guild.member_count or 0 for guild in client.guilds)
+    body = (f"## 🟢 {client.user.name}\n📊 **Latency:** {client.latency * 1000:.0f} ms\n"
+            f"⏱️ **Uptime:** {uptime}\n🖥️ **Resources**\n\u2003▣ RAM: {ram:.0f} MB\n\u2003⚙️ CPU: {cpu:.1f}%\n"
+            f"📈 **Size:** {size:.2f} MB data\n🌐 **Servers:** {len(client.guilds)}\n👥 **Members:** {members:,}")
+    await interaction.followup.send(view=card(
+        text(body), discord.ui.Separator(), text(f"-# {client.user.name}"), color=discord.Colour.green()))
+
+
+@client.tree.command(name="say", description="[OWN] Make the bot send a message")
+@app_commands.describe(message="The message to send", reply_to="Message ID or message link to reply to",
+                       attachment="Optional image, GIF or file")
+@app_commands.guild_only()
+async def say(interaction: discord.Interaction, message: app_commands.Range[str, 1, 2000] = None,
+              reply_to: str = None, attachment: discord.Attachment = None):
+    if not is_owner(interaction.user.id):
+        await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
+        return
+    if not message and not attachment:
+        await interaction.response.send_message("Give me a message or an attachment.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        extra = {}
+        if reply_to:
+            found = re.fullmatch(r"(?:https://\S*?/channels/\d+/(\d+)/)?(\d+)", reply_to.strip())
+            if not found or (found[1] and int(found[1]) != interaction.channel_id):
+                await interaction.followup.send("Use a message ID or link from this channel.", ephemeral=True)
+                return
+            extra["reference"] = interaction.channel.get_partial_message(int(found[2]))
+        if attachment:
+            extra["file"] = await attachment.to_file()
+        await interaction.channel.send(message, **extra)
+    except discord.HTTPException as error:
+        print("Say failed:", error)
+        await interaction.followup.send("I couldn't send it. Check the message ID and my permissions.", ephemeral=True)
+        return
+    await interaction.followup.send("Sent.", ephemeral=True)
+
+
 @client.tree.command(name="use-backup", description="Use up one of a member's extra backups (owner only)")
 @app_commands.guild_only()
 async def use_backup(interaction: discord.Interaction, user: discord.User):
@@ -1619,408 +2023,4 @@ async def reset_rc_command(interaction: discord.Interaction, user: discord.User 
     await interaction.followup.send(f"Reset {count} balance(s) to 0 RC.", ephemeral=True)
 
 
-
-async def emit_store_log(guild, event, user_id, **details):
-    """Social and moderation events use the existing redemption log channel."""
-    try:
-        number = await next_number(guild.id, "social")
-        now = datetime.now(timezone.utc)
-        lines = [f"**Member:** <@{user_id}>", f"**Time:** {stamp(now)}"]
-        for key, value in details.items():
-            if value is not None:
-                label = re.sub(r"(?<!^)(?=[A-Z])", " ", key).replace("_", " ").title()
-                lines.append(f"**{label}:** {value}")
-        view = log_card(f"{event} #{number:03}", "\n".join(lines), footer="Merchant activity")
-        await (await log_channel(guild, "redeem")).send(view=view)
-    except Exception as error:
-        print("Social log failed:", error)
-
-
-# ==================== gifting, trading and help
-ITEM_INDEX = {name: i for i, (name, _, _) in enumerate(ITEMS)}
-social_offers = social_blacklist = None
-
-
-def blacklist_key(guild_id, user_id):
-    return f"{guild_id}:{user_id}"
-
-
-async def is_blacklisted(guild_id, user_id, session=None):
-    return await social_blacklist.find_one({"_id": blacklist_key(guild_id, user_id)}, session=session) is not None
-
-
-async def social_available(guild_id, *user_ids, session=None):
-    for uid in user_ids:
-        if await is_blacklisted(guild_id, uid, session):
-            raise ValueError("A member is blacklisted from the Raid Store.")
-
-
-async def move_inventory(session, guild_id, sender, receiver, item, quantity):
-    query = {"guildId": str(guild_id), "userId": str(sender), "item": item,
-             "redeemed": {"$ne": True}, "redeeming": {"$ne": True}}
-    rows = await purchases.find(query, {"_id": 1}, session=session).limit(quantity).to_list(length=quantity)
-    if len(rows) != quantity:
-        raise ValueError(f"<@{sender}> no longer has {quantity} × {item}.")
-    ids = [r["_id"] for r in rows]
-    result = await purchases.update_many({**query, "_id": {"$in": ids}},
-        {"$set": {"userId": str(receiver), "transferredAt": datetime.now(timezone.utc)},
-         "$push": {"previousOwners": str(sender)}}, session=session)
-    if result.modified_count != quantity:
-        raise ValueError("An item changed while the offer was being completed.")
-
-
-async def complete_social(offer_id, actor_id):
-    """Move all items together in a MongoDB transaction."""
-    async def transaction(session):
-        now = time.time()
-        row = await social_offers.find_one({"_id": offer_id}, session=session)
-        if not row or row["status"] != "pending" or row["expiresAt"] <= now:
-            raise ValueError("This offer has expired or is already closed.")
-        expected = row["sender"] if row["kind"] == "gift" else row["recipient"]
-        if str(actor_id) != expected:
-            raise ValueError("This offer is not yours to confirm.")
-        await social_available(row["guildId"], row["sender"], row["recipient"], session=session)
-        changed = await social_offers.update_one(
-            {"_id": offer_id, "status": "pending", "expiresAt": {"$gt": now}},
-            {"$set": {"status": "completed", "completedAt": now}}, session=session)
-        if changed.modified_count != 1:
-            raise ValueError("This offer is already closed.")
-        await move_inventory(session, row["guildId"], row["sender"], row["recipient"],
-                             row["offerItem"], row["offerQuantity"])
-        if row["kind"] == "trade":
-            await move_inventory(session, row["guildId"], row["recipient"], row["sender"],
-                                 row["wantItem"], row["wantQuantity"])
-        return row
-
-    async with purchases.database.client.start_session() as session:
-        return await session.with_transaction(transaction)
-
-
-async def new_social_offer(gid, sender, recipient, item, quantity, want=None, want_quantity=1):
-    if sender == recipient or item not in ITEM_INDEX or not 1 <= quantity <= MAX_STOCK:
-        raise ValueError("Choose another member, a valid item and a quantity from 1 to 15.")
-    if want is not None and (want not in ITEM_INDEX or want == item or not 1 <= want_quantity <= MAX_STOCK):
-        raise ValueError("Choose a different requested item and a quantity from 1 to 15.")
-    await social_available(gid, sender, recipient)
-    owned = await get_inventory(gid, sender)
-    if owned.get(item, 0) < quantity:
-        raise ValueError("You do not have enough of that item.")
-    number = await counters.find_one_and_update({"_id": f"social:{gid}"},
-        {"$inc": {"number": 1}}, upsert=True, return_document=ReturnDocument.AFTER)
-    row = {"_id": uuid.uuid4().hex, "number": number["number"], "guildId": str(gid),
-           "sender": str(sender), "recipient": str(recipient), "offerItem": item,
-           "offerQuantity": quantity, "kind": "trade" if want else "gift", "status": "pending",
-           "createdAt": time.time(), "expiresAt": time.time() + 60}
-    if want:
-        row.update(wantItem=want, wantQuantity=want_quantity)
-    await social_offers.insert_one(row)
-    return row
-
-
-def trade_card(row, status="Pending"):
-    return card(
-        text(f"### Trade Offer #{row['number']:03d}"),
-        discord.ui.Separator(),
-        text(f"**<@{row['sender']}> gives**\n{row['offerQuantity']} × {row['offerItem']}\n\n"
-             f"**<@{row['recipient']}> gives**\n{row['wantQuantity']} × {row['wantItem']}"),
-        discord.ui.Separator(),
-        text(f"**Status:** {status}\n-# Only the recipient can answer. Expires <t:{int(row['expiresAt'])}:R>."),
-        *([discord.ui.ActionRow(TradeDecision(row["_id"], "accept"), TradeDecision(row["_id"], "decline"))]
-          if status == "Pending" else []), color=discord.Colour.dark_grey())
-
-
-async def log_social(row, event):
-    guild = client.get_guild(int(row["guildId"]))
-    if guild:
-        await emit_store_log(guild, event, int(row["sender"]), recipient=f"<@{row['recipient']}>",
-            item=row["offerItem"], quantity=row["offerQuantity"], requestedItem=row.get("wantItem"),
-            requestedQuantity=row.get("wantQuantity"), reference=f"#{row['number']:03d}")
-
-
-class TradeDecision(discord.ui.DynamicItem[discord.ui.Button],
-                    template=r"store:trade:(?P<id>[0-9a-f]{32}):(?P<act>accept|decline)"):
-    def __init__(self, offer_id, act):
-        self.offer_id, self.act = offer_id, act
-        super().__init__(discord.ui.Button(label=act.title(),
-            style=discord.ButtonStyle.success if act == "accept" else discord.ButtonStyle.danger,
-            custom_id=f"store:trade:{offer_id}:{act}"))
-
-    @classmethod
-    async def from_custom_id(cls, interaction, item, match, /):
-        return cls(match["id"], match["act"])
-
-    async def callback(self, interaction):
-        await interaction.response.defer()
-        row = await social_offers.find_one({"_id": self.offer_id})
-        if not row or str(interaction.user.id) != row["recipient"]:
-            return await interaction.followup.send("This offer is not yours.", ephemeral=True)
-        if row["status"] != "pending" or row["expiresAt"] <= time.time():
-            status = row["status"].title() if row["status"] != "pending" else "Expired"
-            return await interaction.edit_original_response(view=trade_card(row, status))
-        if self.act == "decline":
-            changed = await social_offers.update_one({"_id": self.offer_id, "status": "pending",
-                "expiresAt": {"$gt": time.time()}}, {"$set": {"status": "declined"}})
-            status = "Declined" if changed.modified_count else "Closed"
-        else:
-            try:
-                row = await complete_social(self.offer_id, interaction.user.id)
-                status = "Completed"
-            except ValueError as exc:
-                return await interaction.followup.send(str(exc), ephemeral=True)
-            except Exception as exc:
-                print("Trade completion failed:", exc)
-                return await interaction.followup.send("Trade could not be confirmed. Contact the server team.",
-                                                       ephemeral=True)
-        await interaction.edit_original_response(view=trade_card(row, status))
-        await log_social(row, f"Trade {status}")
-
-
-@tasks.loop(seconds=5)
-async def expire_trades():
-    try:
-        async for row in social_offers.find({"kind": "trade", "status": "pending",
-                                              "expiresAt": {"$lte": time.time()}}):
-            changed = await social_offers.update_one({"_id": row["_id"], "status": "pending"},
-                                                    {"$set": {"status": "expired"}})
-            if not changed.modified_count:
-                continue
-            if row.get("dmChannel") and row.get("dmMessage"):
-                try:
-                    channel = client.get_partial_messageable(row["dmChannel"])
-                    await channel.get_partial_message(row["dmMessage"]).edit(view=trade_card(row, "Expired"))
-                except discord.HTTPException:
-                    pass
-    except Exception as exc:
-        print("Trade expiry check failed:", exc)
-
-
-@expire_trades.before_loop
-async def before_expire_trades():
-    await client.wait_until_ready()
-
-
-async def resolve_recipient(guild, value):
-    match = re.fullmatch(r"(?:<@!?(\d+)>|(\d+))", str(value).strip())
-    if not match:
-        raise ValueError("Enter a member mention or Discord user ID.")
-    uid = int(match[1] or match[2])
-    member = guild.get_member(uid)
-    if member is None:
-        try:
-            member = await guild.fetch_member(uid)
-        except discord.HTTPException:
-            raise ValueError("That member could not be found in this server.") from None
-    if member.bot:
-        raise ValueError("Choose a member, not a bot.")
-    return member
-
-
-async def send_trade(guild, sender, recipient, item, quantity, want, want_quantity):
-    row = await new_social_offer(guild.id, sender, recipient.id, item, quantity, want, want_quantity)
-    try:
-        message = await recipient.send(view=trade_card(row))
-    except discord.HTTPException:
-        await social_offers.update_one({"_id": row["_id"], "status": "pending"}, {"$set": {"status": "undelivered"}})
-        raise ValueError("The recipient could not receive the DM. No items were moved.") from None
-    await social_offers.update_one({"_id": row["_id"]}, {"$set": {
-        "dmChannel": message.channel.id, "dmMessage": message.id}})
-    await log_social(row, "Trade Offered")
-    return row
-
-
-class GiftConfirm(discord.ui.LayoutView):
-    def __init__(self, uid, target, item, quantity, step=1):
-        super().__init__(timeout=120)
-        self.uid, self.target, self.item, self.quantity, self.step = uid, target, item, quantity, step
-        self.done = False
-        yes = discord.ui.Button(label="Continue" if step == 1 else "Send gift", style=discord.ButtonStyle.success)
-        no = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
-        yes.callback, no.callback = self.confirm, self.cancel
-        self.add_item(discord.ui.Container(text(f"### Gift {quantity} × {item}\n"
-            f"**To:** {target.mention}\n**Confirmation:** {step}/2\n"
-            "-# This transfer cannot be undone."), discord.ui.ActionRow(yes, no)))
-
-    async def confirm(self, interaction):
-        if self.done or interaction.user.id != self.uid:
-            return
-        self.done = True
-        self.stop()
-        if self.step == 1:
-            return await interaction.response.edit_message(
-                view=GiftConfirm(self.uid, self.target, self.item, self.quantity, 2))
-        await interaction.response.defer()
-        try:
-            row = await new_social_offer(interaction.guild_id, self.uid, self.target.id, self.item, self.quantity)
-            row = await complete_social(row["_id"], self.uid)
-            await log_social(row, "Gift Completed")
-            result = notice("Gift Sent", f"{self.quantity} × {self.item} sent to {self.target.mention}.")
-        except ValueError as exc:
-            result = notice("Gift Not Sent", str(exc))
-        except Exception as exc:
-            print("Gift completion failed:", exc)
-            result = notice("Check Gift Status", "Check your inventory before retrying. Contact the server team if needed.")
-        await interaction.edit_original_response(view=result)
-
-    async def cancel(self, interaction):
-        if self.done or interaction.user.id != self.uid:
-            return
-        self.done = True
-        self.stop()
-        await interaction.response.edit_message(view=notice("Cancelled", "No gift was sent."))
-
-
-def canonical_item(value):
-    return next((name for name in ITEM_INDEX if name.casefold() == value.strip().casefold()), None)
-
-
-class SocialModal(discord.ui.Modal):
-    def __init__(self, item, kind):
-        super().__init__(title=f"{kind.title()} {item}"[:45], timeout=180)
-        self.item, self.kind = item, kind
-        self.recipient = discord.ui.TextInput(label="Recipient mention or user ID", max_length=32)
-        self.quantity = discord.ui.TextInput(label="Quantity to give", default="1", max_length=2)
-        self.add_item(self.recipient)
-        self.add_item(self.quantity)
-        if kind == "trade":
-            self.want = discord.ui.TextInput(label="Item you want", placeholder="Exact store item name", max_length=40)
-            self.want_quantity = discord.ui.TextInput(label="Quantity you want", default="1", max_length=2)
-            self.add_item(self.want)
-            self.add_item(self.want_quantity)
-
-    async def on_submit(self, interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            target = await resolve_recipient(interaction.guild, self.recipient.value)
-            qty = int(self.quantity.value)
-            if not 1 <= qty <= MAX_STOCK or target.id == interaction.user.id:
-                raise ValueError("Choose another member and a quantity from 1 to 15.")
-            await social_available(interaction.guild_id, interaction.user.id, target.id)
-            if self.kind == "gift":
-                return await interaction.followup.send(
-                    view=GiftConfirm(interaction.user.id, target, self.item, qty), ephemeral=True)
-            wanted = canonical_item(self.want.value)
-            if not wanted:
-                raise ValueError("Enter the exact name of a store item.")
-            row = await send_trade(interaction.guild, interaction.user.id, target, self.item, qty,
-                                   wanted, int(self.want_quantity.value))
-            await interaction.followup.send(f"Trade #{row['number']:03d} sent by DM. It expires in 60 seconds.",
-                                              ephemeral=True)
-        except ValueError as exc:
-            await interaction.followup.send(str(exc), ephemeral=True)
-        except Exception as exc:
-            print("Social request failed:", exc)
-            await interaction.followup.send("Could not send the request. Check your inventory before retrying.",
-                                              ephemeral=True)
-
-
-ITEM_CHOICES = [app_commands.Choice(name=name, value=name) for name in ITEM_INDEX]
-
-
-@client.tree.command(name="gift", description="Gift an unredeemed inventory item")
-@app_commands.guild_only()
-@app_commands.choices(item=ITEM_CHOICES)
-async def gift_command(interaction: discord.Interaction, user: discord.Member, item: app_commands.Choice[str],
-                       quantity: app_commands.Range[int, 1, 15] = 1):
-    if user.bot or user.id == interaction.user.id:
-        return await interaction.response.send_message("Choose another human member.", ephemeral=True)
-    await interaction.response.send_message(view=GiftConfirm(interaction.user.id, user, item.value, quantity),
-                                             ephemeral=True)
-
-
-@client.tree.command(name="trade", description="Send a 60-second item trade request")
-@app_commands.guild_only()
-@app_commands.choices(offer=ITEM_CHOICES, want=ITEM_CHOICES)
-async def trade_command(interaction: discord.Interaction, user: discord.Member,
-                        offer: app_commands.Choice[str], want: app_commands.Choice[str],
-                        offer_quantity: app_commands.Range[int, 1, 15] = 1,
-                        want_quantity: app_commands.Range[int, 1, 15] = 1):
-    if user.bot:
-        return await interaction.response.send_message("Choose a human member.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    try:
-        row = await send_trade(interaction.guild, interaction.user.id, user, offer.value, offer_quantity,
-                               want.value, want_quantity)
-        await interaction.followup.send(f"Trade #{row['number']:03d} sent by DM. Expires in 60 seconds.",
-                                          ephemeral=True)
-    except ValueError as exc:
-        await interaction.followup.send(str(exc), ephemeral=True)
-
-
-@client.tree.command(name="blacklist", description="Exclude a member from the Raid Store (owner only)")
-@app_commands.guild_only()
-async def blacklist_command(interaction: discord.Interaction, user: discord.Member, reason: str = "No reason given"):
-    if not is_owner(interaction.user.id):
-        return await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    await social_blacklist.update_one({"_id": blacklist_key(interaction.guild_id, user.id)},
-        {"$set": {"guildId": str(interaction.guild_id), "userId": str(user.id), "reason": reason[:300],
-                  "by": str(interaction.user.id), "at": datetime.now(timezone.utc)}}, upsert=True)
-    await emit_store_log(interaction.guild, "Blacklisted", user.id, reason=reason[:300],
-                         by=f"<@{interaction.user.id}>")
-    await interaction.followup.send(f"{user.mention} was blacklisted from the store.", ephemeral=True)
-
-
-remove_group = app_commands.Group(name="remove", description="Remove a store restriction")
-
-
-@remove_group.command(name="blacklist", description="Remove a store blacklist entry (owner only)")
-async def remove_blacklist(interaction: discord.Interaction, user: discord.Member):
-    if not interaction.guild_id or not is_owner(interaction.user.id):
-        return await interaction.response.send_message("Only the server owner of the bot can do that.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    result = await social_blacklist.delete_one({"_id": blacklist_key(interaction.guild_id, user.id)})
-    if result.deleted_count:
-        await emit_store_log(interaction.guild, "Blacklist Removed", user.id, by=f"<@{interaction.user.id}>")
-    await interaction.followup.send("Blacklist removed." if result.deleted_count else "No blacklist entry found.",
-                                      ephemeral=True)
-
-
-client.tree.add_command(remove_group)
-
-
-GUIDE = """### Merchant Commands
-**Store**
-/inventory · View, redeem, gift or trade your items.
-/gift · Send an item with two confirmations.
-/trade · Send a 60-second trade offer by DM.
-/inventory · Turn off waiting autopays.
-
-**Raid Coins**
-/balance · Check RC.
-`m bal` · Check your balance.
-`m give @user 10rc` · Give RC.
-**Owner**
-/paste · Post the store.
-/set-rc · Set a balance.
-/reset-rc · Reset balances.
-/use-backup · Use an extra backup slot.
-/blacklist · Exclude a member from the store.
-/remove blacklist · Remove the exclusion.
-**Help**
-/ping · Bot latency and developer.
-/commands · Show this guide."""
-
-
-@client.tree.command(name="commands", description="Show the Merchant command guide")
-async def commands_command(interaction: discord.Interaction):
-    await interaction.response.send_message(view=card(text(GUIDE)), ephemeral=True)
-
-
-@client.tree.command(name="guide", description="Show the Merchant guide")
-async def guide_command(interaction: discord.Interaction):
-    await interaction.response.send_message(view=card(text(GUIDE)), ephemeral=True)
-
-
-@client.tree.command(name="ping", description="Show Merchant latency and developer")
-async def ping_command(interaction: discord.Interaction):
-    latency = round(client.latency * 1000)
-    view = card(text("### Merchant Status"), discord.ui.Separator(),
-        text(f"**Status:** Online\n**Latency:** {latency} ms\n**Developer:** <@1104824804315508866>"),
-        discord.ui.ActionRow(discord.ui.Button(label="Developer Profile",
-            url="https://discord.com/users/1104824804315508866")))
-    await interaction.response.send_message(view=view)
-
-
-if __name__ == "__main__":
-    client.run(os.environ["DISCORD_TOKEN"])
-
+client.run(os.environ["DISCORD_TOKEN"])

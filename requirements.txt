@@ -2,3 +2,4 @@ discord.py
 pymongo
 python-dotenv
 Pillow
+psutil
