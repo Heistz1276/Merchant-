@@ -1355,6 +1355,7 @@ class Merchant(discord.Client):
         self.add_dynamic_items(StoreBuy, StoreAutopay, StorePolicy, TicketDelete)  # panel buttons keep working after a restart
         rotate_store.start()
         midnight_restock.start()
+        scan_mvp_history.start()
         await self.tree.sync()
 
     # The emojis belong to the bot itself, so they work in every server
@@ -1422,8 +1423,23 @@ class Merchant(discord.Client):
         if ticket:
             await log_ticket_delete(channel.guild, ticket, "Removed by hand in Discord")
 
+    async def on_raw_message_edit(self, payload):
+        if payload.channel_id != MVP_CHANNEL_ID or not payload.guild_id:
+            return
+        try:
+            channel = self.get_channel(payload.channel_id) or await self.fetch_channel(payload.channel_id)
+            message = await channel.fetch_message(payload.message_id)
+            await process_mvp_message(message)
+        except Exception as error:
+            print("MVP edited message will be retried by history scan:", error)
+
     # Text commands: "check bal", "m bal", "m give @user 1rc", "m infinite @user"
     async def on_message(self, message):
+        if message.channel.id == MVP_CHANNEL_ID and message.guild:
+            try:
+                await process_mvp_message(message)
+            except Exception as error:
+                print("MVP result will be retried by history scan:", error)
         if message.author.bot or not message.guild:
             return
         fun = message.content.strip().lower()
@@ -3302,4 +3318,129 @@ async def reset_rc_command(interaction: discord.Interaction, user: discord.User 
     await interaction.followup.send(f"Reset {count} balance(s) to 0 RC.", ephemeral=True)
 
 
-client.run(os.environ["DISCORD_TOKEN"])
+# ==================== Raid MVP rewards
+MVP_CHANNEL_ID = 1588390187048763494
+MVP_REWARD = 1
+MVP_TITLE = re.compile(r"\bRaid\s*#\s*(\d+)\s+MVPs?\b", re.I)
+MVP_RANK = re.compile(r"^\s*(?:[•\-]\s*)?#?([1-5])[.)](?:\s|$)")
+MVP_USER = re.compile(r"<@!?(\d{15,22})>")
+
+
+def mvp_message_text(message):
+    """Read raw text from ordinary messages, embeds and Components V2."""
+    parts = [message.content or ""]
+
+    def collect(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key in ("title", "description", "name", "value", "content", "text") and isinstance(child, str):
+                    parts.append(child)
+                elif isinstance(child, (dict, list)):
+                    collect(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child)
+
+    for embed in message.embeds:
+        collect(embed.to_dict())
+    for component in getattr(message, "components", []):
+        if hasattr(component, "to_dict"):
+            collect(component.to_dict())
+    return "\n".join(parts)
+
+
+def parse_mvp_result(message):
+    # Ignore ordinary conversation and read only ranked entries in an MVP result.
+    if not (message.author.bot or getattr(message, "webhook_id", None)):
+        return None
+    body = mvp_message_text(message).replace("`", "").replace("*", "")
+    title = MVP_TITLE.search(body)
+    if not title:
+        return None
+    users = set()
+    for line in body[title.end():].splitlines():
+        if re.search(r"\b(?:Extra Notes|Instructions)\b", line, re.I):
+            break
+        rank = MVP_RANK.match(line)
+        if rank:
+            mention = MVP_USER.search(line[rank.end():])
+            if mention:
+                users.add(int(mention[1]))
+    return (title[1], users) if users else None
+
+
+async def award_mvp(guild_id, raid_number, user_id, message_id):
+    """Atomically credit once per guild, raid and member, including after restarts."""
+    key = {"guildId": str(guild_id), "userId": str(user_id)}
+    marker = f"{MVP_CHANNEL_ID}:{raid_number}"
+    try:
+        await balances.update_one(key, {"$setOnInsert": {"rc": 0}}, upsert=True)
+    except DuplicateKeyError:
+        pass
+    row = await balances.find_one_and_update(
+        {**key, "mvpAwardIds": {"$ne": marker}},
+        {"$inc": {"rc": MVP_REWARD}, "$addToSet": {"mvpAwardIds": marker}},
+        return_document=ReturnDocument.AFTER)
+    if row is None:
+        return False
+    await write_log({**key, "raidNumber": raid_number, "sourceMessageId": str(message_id),
+                     "source": "Raid MVP"}, MVP_REWARD, row["rc"], client.user.id)
+    return True
+
+
+async def process_mvp_message(message):
+    if message.channel.id != MVP_CHANNEL_ID or not message.guild:
+        return 0
+    result = parse_mvp_result(message)
+    if not result:
+        return 0
+    raid_number, users = result
+    awarded = 0
+    for user_id in users:
+        if await award_mvp(message.guild.id, raid_number, user_id, message.id):
+            awarded += 1
+    if awarded:
+        print(f"Raid MVP #{raid_number}: awarded {awarded} RC across {awarded} members.")
+    return awarded
+
+
+@tasks.loop(minutes=5)
+async def scan_mvp_history():
+    """Backfill all history once, then rescan recent messages and new results."""
+    try:
+        channel = client.get_channel(MVP_CHANNEL_ID) or await client.fetch_channel(MVP_CHANNEL_ID)
+        guild = getattr(channel, "guild", None)
+        if not guild or not hasattr(channel, "history"):
+            print("MVP channel is not a guild text channel.")
+            return
+        checkpoints = database["mvp_scans"]
+        key = f"{guild.id}:{MVP_CHANNEL_ID}"
+        saved = await checkpoints.find_one({"_id": key}) or {}
+        last = saved.get("lastMessageId")
+        # Replay a day to catch edits made while the bot was offline.
+        recent = discord.utils.time_snowflake(datetime.now(timezone.utc) - timedelta(days=1))
+        after = discord.Object(id=min(last, recent)) if last else None
+        newest = last or 0
+        count = 0
+        async for message in channel.history(limit=None, after=after, oldest_first=True):
+            await process_mvp_message(message)
+            newest = max(newest, message.id)
+            count += 1
+            if count % 100 == 0:
+                await checkpoints.update_one({"_id": key}, {"$max": {"lastMessageId": newest}}, upsert=True)
+        if newest:
+            await checkpoints.update_one({"_id": key}, {"$max": {"lastMessageId": newest}}, upsert=True)
+    except (discord.HTTPException, OSError) as error:
+        print("MVP history unavailable; retrying later:", error)
+    except Exception as error:
+        # Do not advance past a failed result. The next scan retries it.
+        print("MVP history scan failed; retrying later:", error)
+
+
+@scan_mvp_history.before_loop
+async def before_mvp_history():
+    await client.wait_until_ready()
+
+
+if __name__ == "__main__":
+    client.run(os.environ["DISCORD_TOKEN"])
