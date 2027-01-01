@@ -2844,8 +2844,8 @@ STORE_TZ = timezone(timedelta(hours=5, minutes=30))  # India time
 # so the reset is Monday 00:00 in STORE_TZ
 WEEK_OFFSET = 4 * 24 * 60 * 60 - int(STORE_TZ.utcoffset(None).total_seconds())
 SALE_LENGTH = 24 * 60 * 60       # the sale lasts the whole restock day
-SALE_PERCENT = 80
-PANEL_LAYOUT = 8                 # raise this to redraw panels already posted
+SALE_PERCENT = 40
+PANEL_LAYOUT = 9                 # raise this to redraw panels already posted
 MAX_STOCK = 15                   # each item restocks with 1 to this many
 
 # (name, price, description). The panel pictures show these prices, so change both together.
