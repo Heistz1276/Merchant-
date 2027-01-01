@@ -3319,7 +3319,7 @@ async def reset_rc_command(interaction: discord.Interaction, user: discord.User 
 
 
 # ==================== Raid MVP rewards
-MVP_CHANNEL_ID = 1588390187048763494
+MVP_CHANNEL_ID = 1524379574585000006
 MVP_REWARD = 1
 MVP_TITLE = re.compile(r"\bRaid\s*#\s*(\d+)\s+MVPs?\b", re.I)
 MVP_RANK = re.compile(r"^\s*(?:[•\-]\s*)?#?([1-5])[.)](?:\s|$)")
