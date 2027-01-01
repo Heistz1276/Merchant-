@@ -1338,6 +1338,74 @@ load_dotenv()
 ERROR = "⚠️ Something went wrong. Check the balance before trying again."
 
 
+# ==================== raid coins from the crusher's MVP messages
+RAID_CHANNEL = 1524379574585000006
+RAID_CATEGORY = 1507282765400248340
+RAID_COINS = 1  # per person per raid
+RAID_TITLE = re.compile(r"raid\W*#\s*(\d+)\W*mvps", re.IGNORECASE)
+MENTION = re.compile(r"<@!?(\d+)>")  # people only, not roles
+raid_lock = asyncio.Lock()
+
+
+def message_text(message):
+    """All the text in a message: plain text, embeds and component cards."""
+    parts = [message.content or ""]
+    for embed in message.embeds:
+        parts += [embed.author.name, embed.title, embed.description, embed.footer.text]
+        for field in embed.fields:
+            parts += [field.name, field.value]
+
+    def walk(item):
+        parts.append(getattr(item, "content", None))
+        for child in getattr(item, "children", None) or []:
+            walk(child)
+
+    for component in message.components:
+        walk(component)
+    return "\n".join(part for part in parts if isinstance(part, str))
+
+
+def read_raid(message):
+    """(raid number, ids of the people in it), or None if this isn't an MVP message."""
+    if message.channel.id != RAID_CHANNEL or not message.author.bot:
+        return None  # people can't type a fake raid to get coins
+    words = message_text(message)
+    title = RAID_TITLE.search(words)
+    if not title:
+        return None
+    words = re.sub(r"```.*?```", "", words, flags=re.DOTALL)  # skip the extra notes box
+    return int(title.group(1)), {int(i) for i in MENTION.findall(words)}
+
+
+async def give_raid_coin(guild_id, user_id, raid):
+    """True if the coin was added, False if they already got it for this raid."""
+    key = {"guildId": str(guild_id), "userId": str(user_id)}
+    async with raid_lock:
+        for _ in range(2):  # a second try in case their balance was created just now
+            try:
+                # one single database step: the coin and the raid number are saved together
+                row = await balances.find_one_and_update(
+                    {**key, "raids": {"$ne": raid}},
+                    {"$inc": {"rc": RAID_COINS}, "$addToSet": {"raids": raid}},
+                    upsert=True, return_document=ReturnDocument.AFTER)
+            except DuplicateKeyError:
+                continue
+            await write_log({**key, "raid": raid}, RAID_COINS, row["rc"], "raid")
+            return True
+    return False
+
+
+async def award_raid(guild_id, message):
+    found = read_raid(message)
+    if not found:
+        return
+    raid, people = found
+    added = [user_id for user_id in people if await give_raid_coin(guild_id, user_id, raid)]
+    if added:
+        print(f"Raid #{raid}: gave {RAID_COINS} RC to {len(added)} people")
+        await run_autopay(guild_id)
+
+
 class Merchant(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
@@ -1355,7 +1423,6 @@ class Merchant(discord.Client):
         self.add_dynamic_items(StoreBuy, StoreAutopay, StorePolicy, TicketDelete)  # panel buttons keep working after a restart
         rotate_store.start()
         midnight_restock.start()
-        scan_mvp_history.start()
         await self.tree.sync()
 
     # The emojis belong to the bot itself, so they work in every server
@@ -1423,23 +1490,25 @@ class Merchant(discord.Client):
         if ticket:
             await log_ticket_delete(channel.guild, ticket, "Removed by hand in Discord")
 
+    # Text commands: "check bal", "m bal", "m give @user 1rc", "m infinite @user"
+    # MVP messages that are edited after posting are counted too
     async def on_raw_message_edit(self, payload):
-        if payload.channel_id != MVP_CHANNEL_ID or not payload.guild_id:
+        if payload.channel_id != RAID_CHANNEL or not payload.guild_id:
             return
         try:
             channel = self.get_channel(payload.channel_id) or await self.fetch_channel(payload.channel_id)
             message = await channel.fetch_message(payload.message_id)
-            await process_mvp_message(message)
+            if message.author != self.user:
+                await award_raid(payload.guild_id, message)
         except Exception as error:
-            print("MVP edited message will be retried by history scan:", error)
+            print("Raid edit failed (use /load):", error)
 
-    # Text commands: "check bal", "m bal", "m give @user 1rc", "m infinite @user"
     async def on_message(self, message):
-        if message.channel.id == MVP_CHANNEL_ID and message.guild:
+        if message.guild and message.channel.id == RAID_CHANNEL and message.author != self.user:
             try:
-                await process_mvp_message(message)
+                await award_raid(message.guild.id, message)
             except Exception as error:
-                print("MVP result will be retried by history scan:", error)
+                print("Raid reward failed (use /load):", error)
         if message.author.bot or not message.guild:
             return
         fun = message.content.strip().lower()
@@ -1511,6 +1580,88 @@ async def set_rc(interaction: discord.Interaction, user: discord.User,
         await set_text(interaction.guild_id, user.id, amount, interaction.user.id),
         ephemeral=True)
     await run_autopay(interaction.guild_id, user.id)
+
+
+class LoadConfirm(discord.ui.View):
+    def __init__(self, raids):
+        super().__init__(timeout=600)
+        self.raids, self.done = raids, False
+
+    async def interaction_check(self, interaction):
+        return is_owner(interaction.user.id) and await allowed(interaction)
+
+    @discord.ui.button(label="Add the coins", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction, button):
+        if self.done:
+            return
+        self.done = True
+        await interaction.response.edit_message(content="Adding coins, please wait...", view=None)
+        added = 0
+        try:
+            for raid, people in sorted(self.raids.items()):
+                for user_id in people:
+                    added += await give_raid_coin(interaction.guild_id, user_id, raid)
+        except Exception as error:
+            print("Load failed:", error)
+            await interaction.edit_original_response(
+                content=f"⚠️ Stopped after {added} coins. Run /load again; nothing gets added twice.")
+            return
+        await interaction.edit_original_response(content=f"✅ Added {added * RAID_COINS} Raid Coins.")
+        await run_autopay(interaction.guild_id)
+
+
+@client.tree.command(name="load", description="Give Raid Coins for past raids (owner only)")
+@app_commands.guild_only()
+async def load(interaction: discord.Interaction):
+    if not is_owner(interaction.user.id):
+        await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    channel = interaction.guild.get_channel(RAID_CHANNEL)
+    if channel is None:
+        await interaction.followup.send(
+            "I can't find the raid channel here. Check that I can see it.", ephemeral=True)
+        return
+    raids = {}
+    try:
+        async for message in channel.history(limit=None, oldest_first=True):
+            found = read_raid(message)
+            if found:
+                raids.setdefault(found[0], set()).update(found[1])
+    except discord.Forbidden:
+        await interaction.followup.send(
+            "I need View Channel and Read Message History in the raid channel.", ephemeral=True)
+        return
+    if not raids:
+        await interaction.followup.send("I found no raid MVP messages.", ephemeral=True)
+        return
+
+    # only count what hasn't been paid yet
+    paid = {}
+    async for row in balances.find({"guildId": str(interaction.guild_id)}):
+        paid[int(row["userId"])] = set(row.get("raids", []))
+    new = {}
+    for raid, people in raids.items():
+        for user_id in people:
+            if raid not in paid.get(user_id, set()):
+                new[user_id] = new.get(user_id, 0) + 1
+
+    sizes = [len(people) for people in raids.values()]
+    lines = ["COINS TO ADD (name, user id, coins)"]
+    for user_id, count in sorted(new.items(), key=lambda pair: -pair[1]):
+        member = interaction.guild.get_member(user_id) or client.get_user(user_id)
+        lines.append(f"{member.display_name if member else 'unknown'}  {user_id}  {count * RAID_COINS}")
+    lines.append("\nPEOPLE FOUND IN EACH RAID")
+    lines += [f"#{raid}: {len(people)}" for raid, people in sorted(raids.items())]
+    report = discord.File(io.BytesIO("\n".join(lines).encode()), filename="raid_preview.txt")
+    summary = (f"Found **{len(raids)}** raids (#{min(raids)} to #{max(raids)}), "
+               f"**{min(sizes)} to {max(sizes)}** people in each.\n"
+               f"To add: **{sum(new.values()) * RAID_COINS}** coins to **{len(new)}** people.\n"
+               "Check the file before you press the button.")
+    if channel.category_id != RAID_CATEGORY:
+        summary += "\n⚠️ This channel isn't in the category you gave me."
+    extra = {"view": LoadConfirm(raids)} if new else {}
+    await interaction.followup.send(summary, file=report, ephemeral=True, **extra)
 
 
 @client.tree.error
@@ -3318,227 +3469,4 @@ async def reset_rc_command(interaction: discord.Interaction, user: discord.User 
     await interaction.followup.send(f"Reset {count} balance(s) to 0 RC.", ephemeral=True)
 
 
-# ==================== Raid MVP rewards
-MVP_CHANNEL_ID = 1524379574585000006
-MVP_REWARD = 1
-MVP_TITLE = re.compile(r"\bRaid\s*#\s*(\d+)\s+MVPs?\b", re.I)
-MVP_RANK = re.compile(r"^\s*(?:[•\-]\s*)?#?([1-5])[.)](?:\s|$)")
-MVP_USER = re.compile(r"<@!?(\d{15,22})>")
-
-
-def mvp_message_text(message):
-    """Read raw text from ordinary messages, embeds and Components V2."""
-    parts = [message.content or ""]
-
-    def collect(value):
-        if isinstance(value, dict):
-            for key, child in value.items():
-                if key in ("title", "description", "name", "value", "content", "text") and isinstance(child, str):
-                    parts.append(child)
-                elif isinstance(child, (dict, list)):
-                    collect(child)
-        elif isinstance(value, list):
-            for child in value:
-                collect(child)
-
-    for embed in message.embeds:
-        collect(embed.to_dict())
-    for component in getattr(message, "components", []):
-        if hasattr(component, "to_dict"):
-            collect(component.to_dict())
-    return "\n".join(parts)
-
-
-def parse_mvp_result(message):
-    # Ignore ordinary conversation and read only ranked entries in an MVP result.
-    if not (message.author.bot or getattr(message, "webhook_id", None)):
-        return None
-    body = mvp_message_text(message).replace("`", "").replace("*", "")
-    title = MVP_TITLE.search(body)
-    if not title:
-        return None
-    users = set()
-    for line in body[title.end():].splitlines():
-        if re.search(r"\b(?:Extra Notes|Instructions)\b", line, re.I):
-            break
-        rank = MVP_RANK.match(line)
-        if rank:
-            mention = MVP_USER.search(line[rank.end():])
-            if mention:
-                users.add(int(mention[1]))
-    return (title[1], users) if users else None
-
-
-async def award_mvp(guild_id, raid_number, user_id, message_id):
-    """Atomically credit once per guild, raid and member, including after restarts."""
-    key = {"guildId": str(guild_id), "userId": str(user_id)}
-    marker = f"{MVP_CHANNEL_ID}:{raid_number}"
-    try:
-        await balances.update_one(key, {"$setOnInsert": {"rc": 0}}, upsert=True)
-    except DuplicateKeyError:
-        pass
-    row = await balances.find_one_and_update(
-        {**key, "mvpAwardIds": {"$ne": marker}},
-        {"$inc": {"rc": MVP_REWARD}, "$addToSet": {"mvpAwardIds": marker}},
-        return_document=ReturnDocument.AFTER)
-    if row is None:
-        return False
-    await write_log({**key, "raidNumber": raid_number, "sourceMessageId": str(message_id),
-                     "source": "Raid MVP"}, MVP_REWARD, row["rc"], client.user.id)
-    return True
-
-
-async def process_mvp_message(message, *, loaded=False):
-    if message.channel.id != MVP_CHANNEL_ID or not message.guild:
-        return 0
-    if not loaded and not await mvp_is_loaded(message.guild.id):
-        return 0
-    result = parse_mvp_result(message)
-    if not result:
-        return 0
-    raid_number, users = result
-    awarded = 0
-    for user_id in users:
-        if await award_mvp(message.guild.id, raid_number, user_id, message.id):
-            awarded += 1
-    if awarded:
-        print(f"Raid MVP #{raid_number}: awarded {awarded} RC across {awarded} members.")
-    return awarded
-
-
-MVP_SCAN_LOCK = asyncio.Lock()
-MVP_LOAD_TASKS = set()
-
-
-def mvp_scan_key(guild_id):
-    return f"{guild_id}:{MVP_CHANNEL_ID}"
-
-
-async def mvp_is_loaded(guild_id):
-    row = await database["mvp_scans"].find_one({"_id": mvp_scan_key(guild_id)}, {"enabled": 1})
-    return bool(row and row.get("enabled"))
-
-
-async def run_mvp_scan(guild_id):
-    """Resume an enabled scan; a database lease coordinates replicas."""
-    if MVP_SCAN_LOCK.locked():
-        return
-    async with MVP_SCAN_LOCK:
-        scans = database["mvp_scans"]
-        key = mvp_scan_key(guild_id)
-        lease = uuid.uuid4().hex
-        now = time.time()
-        saved = await scans.find_one_and_update(
-            {"_id": key, "enabled": True,
-             "$or": [{"leaseUntil": {"$lte": now}}, {"leaseUntil": {"$exists": False}}]},
-            {"$set": {"leaseId": lease, "leaseUntil": now + 180, "state": "running",
-                      "scanned": 0, "awarded": 0, "startedAt": now}, "$unset": {"error": ""}},
-            return_document=ReturnDocument.AFTER)
-        if not saved:
-            return
-        count = awarded = pending_awards = 0
-        newest = saved.get("lastMessageId", 0)
-        flushed_at = time.time()
-
-        async def checkpoint():
-            nonlocal pending_awards, flushed_at
-            await scans.update_one({"_id": key, "leaseId": lease}, {
-                "$set": {"scanned": count, "awarded": awarded, "leaseUntil": time.time() + 180},
-                "$max": {"lastMessageId": newest},
-                "$inc": {"totalAwarded": pending_awards}})
-            pending_awards = 0
-            flushed_at = time.time()
-
-        try:
-            channel = client.get_channel(MVP_CHANNEL_ID) or await client.fetch_channel(MVP_CHANNEL_ID)
-            if not getattr(channel, "guild", None) or channel.guild.id != guild_id:
-                raise ValueError("MVP channel is not in this server.")
-            recent = discord.utils.time_snowflake(datetime.now(timezone.utc) - timedelta(days=1))
-            after = discord.Object(id=min(newest, recent)) if newest else None
-            async for message in channel.history(limit=None, after=after, oldest_first=True):
-                paid = await process_mvp_message(message, loaded=True)
-                awarded += paid
-                pending_awards += paid
-                newest = max(newest, message.id)
-                count += 1
-                if count % 50 == 0 or time.time() - flushed_at > 10:
-                    await checkpoint()
-            await checkpoint()
-            await scans.update_one({"_id": key, "leaseId": lease}, {
-                "$set": {"state": "complete", "finishedAt": time.time()},
-                "$unset": {"leaseId": "", "leaseUntil": ""}})
-            print(f"MVP scan complete: {count} messages, {awarded} RC awarded this pass.")
-        except Exception as error:
-            try:
-                await checkpoint()
-                await scans.update_one({"_id": key, "leaseId": lease}, {
-                    "$set": {"state": "error", "error": str(error)[:300], "finishedAt": time.time()},
-                    "$unset": {"leaseId": "", "leaseUntil": ""}})
-            finally:
-                print("MVP scan failed; it will retry:", error)
-
-
-@tasks.loop(minutes=5)
-async def scan_mvp_history():
-    """Only resume scans explicitly enabled with /load."""
-    try:
-        async for row in database["mvp_scans"].find({"enabled": True}):
-            await run_mvp_scan(int(row["guildId"]))
-    except Exception as error:
-        print("MVP scan scheduler failed:", error)
-
-
-@scan_mvp_history.before_loop
-async def before_mvp_history():
-    await client.wait_until_ready()
-
-
-def queue_mvp_scan(guild_id):
-    task = asyncio.create_task(run_mvp_scan(guild_id))
-    MVP_LOAD_TASKS.add(task)
-    task.add_done_callback(MVP_LOAD_TASKS.discard)
-
-
-@client.tree.command(name="load", description="Start or check the MVP reward history scan")
-@app_commands.guild_only()
-async def load_mvp(interaction: discord.Interaction):
-    if not is_owner(interaction.user.id):
-        return await interaction.response.send_message("Only the bot owner can start MVP loading.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    try:
-        channel = client.get_channel(MVP_CHANNEL_ID) or await client.fetch_channel(MVP_CHANNEL_ID)
-        if not getattr(channel, "guild", None) or channel.guild.id != interaction.guild_id:
-            return await interaction.followup.send("Run /load in the server containing the MVP channel.", ephemeral=True)
-        scans = database["mvp_scans"]
-        key = mvp_scan_key(interaction.guild_id)
-        row = await scans.find_one({"_id": key}) or {}
-        if not row.get("enabled"):
-            await scans.update_one({"_id": key}, {
-                "$set": {"enabled": True, "guildId": str(interaction.guild_id), "state": "queued"},
-                "$unset": {"lastMessageId": "", "leaseId": "", "leaseUntil": ""}}, upsert=True)
-            queue_mvp_scan(interaction.guild_id)
-            return await interaction.followup.send(
-                f"MVP loading started for <#{MVP_CHANNEL_ID}>. Old results will be credited and new results tracked. "
-                "Run /load again to see progress.", ephemeral=True)
-        if row.get("state") in ("error", "queued") or (
-                row.get("state") == "running" and row.get("leaseUntil", 0) <= time.time()):
-            queue_mvp_scan(interaction.guild_id)
-        state = row.get("state", "queued")
-        lines = [f"**Channel:** <#{MVP_CHANNEL_ID}>", f"**Status:** {state.title()}",
-                 f"**Messages scanned this pass:** {row.get('scanned', 0)}",
-                 f"**RC awarded this pass:** {row.get('awarded', 0)}",
-                 f"**RC awarded by scans since loading:** {row.get('totalAwarded', 0)}",
-                 "**Live tracking:** On"]
-        if row.get("error") and state == "error":
-            lines.append(f"**Last error:** {row['error']}")
-        await interaction.followup.send(view=notice("MVP Loader", "\n".join(lines)), ephemeral=True)
-    except discord.HTTPException:
-        await interaction.followup.send("Discord could not find the MVP channel. Verify the channel ID with your server administrator.",
-                                        ephemeral=True)
-    except Exception as error:
-        print("MVP /load failed:", error)
-        await interaction.followup.send("Could not start the MVP loader. Check the bot logs.", ephemeral=True)
-
-
-if __name__ == "__main__":
-    client.run(os.environ["DISCORD_TOKEN"])
+client.run(os.environ["DISCORD_TOKEN"])
