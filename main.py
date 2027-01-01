@@ -1,5 +1,6 @@
 # Merchant bot: the whole bot in one file
 import asyncio
+from collections import deque
 import base64
 import io
 import os
@@ -11,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from datetime import time as clock
 from pathlib import Path
 
+import aiohttp
 import discord
 import psutil
 from discord import app_commands
@@ -31,12 +33,12 @@ settings = None
 counters = None
 autopay = None
 tickets = None
-database = blacklist = daily = None
+database = blacklist = daily = shop_orders = None
 STARTED = time.time()
 
 
 async def connect(uri):
-    global balances, logs, purchases, panels, stock, settings, counters, autopay, tickets, database, blacklist, daily
+    global balances, logs, purchases, panels, stock, settings, counters, autopay, tickets, database, blacklist, daily, shop_orders
     client = AsyncMongoClient(uri)
     await client.admin.command("ping")
     database = client["merchant"]
@@ -51,6 +53,7 @@ async def connect(uri):
     tickets = database["tickets"]
     blacklist = database["blacklist"]
     daily = database["daily"]  # gifts and trades used per person per day
+    shop_orders = database["shop_orders"]
     await blacklist.create_index([("guildId", 1), ("userId", 1)], unique=True)
     await daily.create_index([("guildId", 1), ("userId", 1), ("day", 1)], unique=True)
     # a trade cut off by a restart must not leave items locked
@@ -105,10 +108,16 @@ def today():
 
 
 # Returns (balance, amount already given today, has infinite RC)
-async def get_wallet(guild_id, user_id):
+async def get_wallet(guild_id, user_id, api=True):
     row = await balances.find_one({"guildId": str(guild_id), "userId": str(user_id)}) or {}
     sent = row.get("dailySent", 0) if row.get("dailyDate") == today() else 0
-    return row.get("rc", 0), sent, row.get("infinite", False)
+    rc, infinite = row.get("rc", 0), row.get("infinite", False)
+    if api and use_api() and not infinite:
+        try:
+            rc += await api_balance(user_id)
+        except ShopError as error:  # crusher is down: merchant coins still work
+            print(error)
+    return rc, sent, infinite
 
 
 # Moves RC between two people. Returns the sender's new balance ("∞" if infinite),
@@ -1273,6 +1282,143 @@ async def is_blacklisted(guild_id, user_id):
     return await blacklist.find_one({"guildId": str(guild_id), "userId": str(user_id)}) is not None
 
 
+# ==================== crusher shop API
+class ShopError(Exception):
+    pass
+
+
+def env_first(*names):
+    return next((os.getenv(n, "").strip() for n in names if os.getenv(n, "").strip()), "")
+
+
+def shop_url():
+    url = (env_first("SHOP_API_URL", "SHOP_URL", "BASE_URL")
+           or "https://discord-crusher-bot-production.up.railway.app").rstrip("/")
+    return url.removesuffix("/api/shop")
+
+
+def shop_token():
+    return env_first("SHOP_API_TOKEN", "API_TOKEN", "SHOP_API_KEY", "API_KEY").removeprefix("Bearer ").strip()
+
+
+def use_api():
+    return bool(shop_url() and shop_token())
+
+
+API_PER_MINUTE = 100  # the API allows 120
+api_calls = deque()
+api_session = None
+blocked_until = 0.0
+
+
+async def api_wait():
+    """Stays under the rate limit and obeys Retry-After."""
+    while True:
+        now = time.monotonic()
+        while api_calls and now - api_calls[0] >= 60:
+            api_calls.popleft()
+        delay = blocked_until - now
+        if len(api_calls) >= API_PER_MINUTE:
+            delay = max(delay, 60 - (now - api_calls[0]))
+        if delay <= 0:
+            api_calls.append(now)
+            return
+        await asyncio.sleep(delay)
+
+
+async def api_request(method, path, body=None):
+    """Returns (status, json). Retries are safe: a repeated orderId is not charged twice."""
+    global api_session, blocked_until
+    if api_session is None or api_session.closed:
+        # long timeout: a sleeping Render service can take about a minute to wake
+        api_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=70))
+    headers = {"Authorization": f"Bearer {shop_token()}"}
+    problem_text = "no answer"
+    for attempt in range(3):
+        await api_wait()
+        try:
+            async with api_session.request(method, shop_url() + path, json=body, headers=headers) as response:
+                if response.status == 429:
+                    try:
+                        pause = float(response.headers.get("Retry-After", 5))
+                    except ValueError:
+                        pause = 5
+                    blocked_until = time.monotonic() + pause
+                    problem_text = "rate limited"
+                    continue
+                if response.status >= 500:
+                    problem_text = f"server error {response.status}"
+                else:
+                    try:
+                        return response.status, await response.json(content_type=None)
+                    except ValueError:
+                        problem_text = f"status {response.status}, reply was not JSON"
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
+            problem_text = type(error).__name__
+        await asyncio.sleep(2 * (attempt + 1))
+    raise ShopError(f"Shop API {path}: {problem_text}")
+
+
+async def api_balance(user_id):
+    status, data = await api_request("GET", f"/api/shop/balance/{user_id}")
+    if status != 200 or not data.get("ok"):
+        raise ShopError(f"Balance failed: {status} {data}")
+    return data["balance"]
+
+
+async def api_change(kind, user_id, amount, order, reason):
+    """kind is "purchase" or "refund". Returns (True, balance) or (False, balance) if too poor."""
+    status, data = await api_request("POST", f"/api/shop/{kind}", {
+        "userId": str(user_id), "amount": int(amount), "orderId": order, "reason": reason[:100]})
+    if status == 200 and data.get("ok"):
+        return True, data.get("balanceAfter")
+    if status == 409 and data.get("code") == "INSUFFICIENT":
+        return False, data.get("balanceAfter")
+    raise ShopError(f"{kind} failed: {status} {data}")
+
+
+async def undo_order(pending):
+    """Returns the RC for a charge that was never delivered."""
+    order, user_id, amount = pending["_id"], pending["userId"], pending["amount"]
+    if not await purchases.find_one({"order": order}):
+        # We may not know whether the charge went through. Sending it again with the
+        # same orderId makes sure it did exactly once, so the refund is always right.
+        charged, _ = await api_change("purchase", user_id, amount, order, "Confirm failed order")
+        if charged:
+            await api_change("refund", user_id, amount, order, "Order failed")
+    await shop_orders.delete_one({"_id": order})
+
+
+@tasks.loop(minutes=2)
+async def settle_orders():
+    old = datetime.now(timezone.utc) - timedelta(minutes=10)  # never touch one in progress
+    async for pending in shop_orders.find({"at": {"$lt": old}}):
+        try:
+            await undo_order(pending)
+        except Exception as error:
+            print(f"Order {pending['_id']} still needs a refund:", error)
+
+
+COOLDOWN_SECONDS = 4
+last_used = {}
+
+
+def cooldown(user_id):
+    """Seconds this person still has to wait, or 0 (which starts a new cooldown)."""
+    now = time.monotonic()
+    left = last_used.get(user_id, 0) + COOLDOWN_SECONDS - now
+    if left > 0:
+        return int(left) + 1
+    last_used[user_id] = now
+    return 0
+
+
+def error_text(error):
+    """The usual error, plus the reason when the shop API caused it."""
+    error = getattr(error, "original", error)
+    return f"{ERROR}\n-# {str(error)[:300]}" if isinstance(error, ShopError) else ERROR
+
+
 ready_guilds = set()  # servers where /set-up has been run
 
 
@@ -1383,7 +1529,7 @@ class ConfirmView(GuardedView):
             new_balance = await transfer_rc(
                 self.guild_id, self.sender.id, self.target.id, self.amount, DAILY_LIMIT)
             if new_balance is None:  # balance or limit changed while waiting
-                wallet = await get_wallet(self.guild_id, self.sender.id)
+                wallet = await get_wallet(self.guild_id, self.sender.id, api=False)
                 result = problem(*wallet, self.amount) or notice("⚠️ Transfer Failed", "Please try again.")
             else:
                 result = notice(
@@ -1432,7 +1578,7 @@ async def start_transfer(client, message, target_id, amount):
     if target.bot:
         return await say("❌ You can't give RC to a bot.")
 
-    balance, sent, infinite = await get_wallet(message.guild.id, message.author.id)
+    balance, sent, infinite = await get_wallet(message.guild.id, message.author.id, api=False)
     refusal = problem(balance, sent, infinite or is_owner(message.author.id), amount)
     if refusal:
         await message.reply(view=refusal, mention_author=False, delete_after=BIG_CARD_SECONDS)
@@ -1614,7 +1760,7 @@ async def log_purchase(guild, user, receipt):
             f"Purchase #{number:03} Completed",
             f"**Buyer:** {user.mention}\n**Buyer Discord:** {who(user)}\n"
             f"**Item:** {receipt['item']}\n**Quantity:** {receipt['quantity']}",
-            f"**Price each:** `{receipt['price']} RC`{' (67% OFF)' if receipt['sale'] else ''}\n"
+            f"**Price each:** `{receipt['price']} RC`{f' ({SALE_PERCENT}% OFF)' if receipt['sale'] else ''}\n"
             f"**Total paid:** `{receipt['paid']} RC`\n"
             f"**Balance after:** `{receipt['balance']} RC`\n"
             f"**Stock left:** {receipt['left']}\n"
@@ -1986,6 +2132,9 @@ class Merchant(discord.Client):
         await self.load_emojis()
         self.add_dynamic_items(StoreBuy, StoreAutopay, StorePolicy, TicketDelete)  # panel buttons keep working after a restart
         rotate_store.start()
+        if use_api():
+            settle_orders.start()
+        print("Crusher API:", "connected to " + shop_url() if use_api() else "OFF (set SHOP_API_TOKEN)")
         midnight_restock.start()
         await self.tree.sync()
 
@@ -2053,6 +2202,18 @@ class Merchant(discord.Client):
             await log_ticket_delete(channel.guild, ticket, "Removed by hand in Discord")
 
     # Text commands: "check bal", "m bal", "m give @user 1rc", "m infinite @user"
+    async def forget_setup(self, guild):
+        ready_guilds.discard(guild.id)
+        key = {"guildId": str(guild.id)}
+        await settings.update_one(key, {"$unset": {"set_up": "", "authorized": ""}})
+        await panels.delete_many(key)
+
+    async def on_guild_join(self, guild):
+        await self.forget_setup(guild)
+
+    async def on_guild_remove(self, guild):
+        await self.forget_setup(guild)
+
     # crusher may fill in its card by editing it
     async def on_raw_message_edit(self, payload):
         channel = self.get_channel(payload.channel_id)
@@ -2071,6 +2232,10 @@ class Merchant(discord.Client):
                 print("Ticket reward failed:", error)
         if message.author.bot or not message.guild or message.guild.id not in ready_guilds:
             return
+        try:
+            await quest_message(message)
+        except Exception as error:
+            print("Quest failed:", error)
         fun = message.content.strip().lower()
         command = parse_text(message.content)
         if not command and fun not in ("!guide", "?guide", "!piro-help"):
@@ -2308,6 +2473,167 @@ async def set_up(interaction: discord.Interaction):
     await interaction.followup.send("✅ Setup complete.", ephemeral=True)
 
 
+async def add_coins(guild_id, user_id, amount, reason):
+    key = {"guildId": str(guild_id), "userId": str(user_id)}
+    row = await balances.find_one_and_update(
+        key, {"$inc": {"rc": amount}}, upsert=True, return_document=ReturnDocument.AFTER)
+    await write_log(key, amount, row["rc"], reason)
+
+
+async def owner_only(interaction):
+    if is_owner(interaction.user.id):
+        return True
+    await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
+    return False
+
+
+@client.tree.command(name="abuse", description="Give coins to random members and start a sale (owner only)")
+@app_commands.describe(coins="Coins for each winner", winners="How many random members",
+                       sale_minutes="How long prices are reduced (0 = no sale)")
+@app_commands.guild_only()
+async def abuse(interaction: discord.Interaction, coins: app_commands.Range[int, 1, 100000],
+                winners: app_commands.Range[int, 1, 500], sale_minutes: app_commands.Range[int, 0, 1440] = 60):
+    if not await owner_only(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    guild = interaction.guild
+    people = [m async for m in guild.fetch_members(limit=None) if not m.bot]
+    picked = random.sample(people, min(winners, len(people)))
+    given, failed = [], 0
+    for member in picked:
+        try:
+            await add_coins(guild.id, member.id, coins, "abuse")
+            given.append(member)
+        except Exception as error:
+            failed += 1
+            print("Abuse reward failed:", error)
+    report = "\n".join(f"{m.display_name} ({m.id}): {coins} RC" for m in given)
+    note = f"Gave **{coins} RC** to **{len(given)}** members. Total: **{coins * len(given)} RC**."
+    if failed:
+        note += f" {failed} failed."
+    await interaction.followup.send(
+        note, file=discord.File(io.BytesIO(report.encode()), filename="winners.txt"), ephemeral=True)
+    if sale_minutes:
+        try:
+            period = store_period(guild.id)
+            until = min(max(sale_end(guild.id), int(time.time()) + sale_minutes * 60), next_reset(period))
+            await save_choice(guild.id, "sale_choice", chosen_sale, {"period": period, "until": int(until)})
+            await reset_store(guild)
+            await interaction.followup.send(
+                f"{SALE_PERCENT}% sale is on, ends <t:{int(until)}:R>.", ephemeral=True)
+        except Exception as error:
+            print("Abuse sale failed:", error)
+            await interaction.followup.send("⚠️ The coins were given, but the sale didn't start.", ephemeral=True)
+    await run_autopay(guild.id)
+
+
+quests = {}  # channel id -> the quest running there (lost if the bot restarts)
+
+
+def no_paste(text):
+    return "\u200b".join(text)  # copy-pasting the announcement won't match
+
+
+async def start_quest(interaction, channels, quest, words):
+    if any(c.id in quests for c in channels):
+        await interaction.response.send_message("A quest is already running there.", ephemeral=True)
+        return
+    for channel in channels:
+        quests[channel.id] = quest
+    try:
+        await channels[0].send(words, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        for channel in channels:
+            quests.pop(channel.id, None)
+        await interaction.response.send_message("I can't send messages there.", ephemeral=True)
+        return
+    await interaction.response.send_message("Quest started.", ephemeral=True)
+
+
+@client.tree.command(name="quest-type", description="First to type the words wins (owner only)")
+@app_commands.guild_only()
+async def quest_type(interaction: discord.Interaction, reward: app_commands.Range[int, 1, 100000],
+                     words: app_commands.Range[str, 1, 100], channel: discord.TextChannel):
+    if await owner_only(interaction):
+        quest = {"kind": "type", "answer": words.strip().casefold(), "reward": reward,
+                 "host": interaction.user.id, "channels": [channel.id]}
+        await start_quest(interaction, [channel], quest,
+                          f"**Quest:** first to type `{no_paste(words.strip())}` wins **{reward} RC**!")
+
+
+@client.tree.command(name="quest-guess", description="First to guess a number from 1 to 100 wins (owner only)")
+@app_commands.guild_only()
+async def quest_guess(interaction: discord.Interaction, reward: app_commands.Range[int, 1, 100000],
+                      channel: discord.TextChannel):
+    if await owner_only(interaction):
+        quest = {"kind": "guess", "answer": random.randint(1, 100), "reward": reward,
+                 "host": interaction.user.id, "channels": [channel.id]}
+        await start_quest(interaction, [channel], quest,
+                          f"**Quest:** guess my number from **1 to 100** to win **{reward} RC**!")
+
+
+@client.tree.command(name="quest-race", description="Type the words in each channel in order (owner only)")
+@app_commands.guild_only()
+async def quest_race(interaction: discord.Interaction, reward: app_commands.Range[int, 1, 100000],
+                     words: app_commands.Range[str, 1, 100], first: discord.TextChannel,
+                     second: discord.TextChannel, third: discord.TextChannel = None):
+    if not await owner_only(interaction):
+        return
+    channels = [c for c in (first, second, third) if c]
+    if len({c.id for c in channels}) != len(channels):
+        await interaction.response.send_message("Pick different channels.", ephemeral=True)
+        return
+    quest = {"kind": "race", "answer": words.strip().casefold(), "reward": reward,
+             "host": interaction.user.id, "channels": [c.id for c in channels], "progress": {}}
+    route = " → ".join(c.mention for c in channels)
+    await start_quest(interaction, channels, quest,
+                      f"**Race:** type `{no_paste(words.strip())}` in {route}, in that order. "
+                      f"First to finish wins **{reward} RC**!")
+
+
+@client.tree.command(name="quest-stop", description="Stop the quest in a channel (owner only)")
+@app_commands.guild_only()
+async def quest_stop(interaction: discord.Interaction, channel: discord.TextChannel):
+    if await owner_only(interaction):
+        quest = quests.get(channel.id)
+        for channel_id in quest["channels"] if quest else []:
+            quests.pop(channel_id, None)
+        await interaction.response.send_message("Stopped." if quest else "No quest there.", ephemeral=True)
+
+
+async def quest_message(message):
+    quest = quests.get(message.channel.id)
+    user = message.author
+    if not quest or user.bot or user.id == quest["host"]:
+        return
+    typed = message.content.strip().casefold()
+    if quest["kind"] == "guess":
+        if not re.fullmatch(r"[0-9]{1,3}", typed):
+            return
+        if int(typed) != quest["answer"]:
+            await message.add_reaction("⬆️" if int(typed) < quest["answer"] else "⬇️")
+            return
+    elif typed != quest["answer"]:
+        return
+    if await is_blacklisted(message.guild.id, user.id):
+        return
+    if quests.get(message.channel.id) is not quest:  # someone else just won
+        return
+    if quest["kind"] == "race":
+        step = quest["progress"].get(user.id, 0)
+        if message.channel.id != quest["channels"][step]:
+            return
+        quest["progress"][user.id] = step + 1
+        if step + 1 < len(quest["channels"]):
+            await message.add_reaction("✅")
+            return
+    for channel_id in quest["channels"]:  # close it before paying, so only one person wins
+        quests.pop(channel_id, None)
+    await add_coins(message.guild.id, user.id, quest["reward"], "quest")
+    await message.reply(f"🏆 {user.mention} wins **{quest['reward']} RC**!")
+    await run_autopay(message.guild.id)
+
+
 @client.tree.error
 async def on_tree_error(interaction, error):
     print(error)
@@ -2323,8 +2649,8 @@ STORE_TZ = timezone(timedelta(hours=5, minutes=30))  # India time
 # so the reset is Monday 00:00 in STORE_TZ
 WEEK_OFFSET = 4 * 24 * 60 * 60 - int(STORE_TZ.utcoffset(None).total_seconds())
 SALE_LENGTH = 24 * 60 * 60       # the sale lasts the whole restock day
-SALE_PERCENT = 67
-PANEL_LAYOUT = 7                 # raise this to redraw panels already posted
+SALE_PERCENT = 80
+PANEL_LAYOUT = 8                 # raise this to redraw panels already posted
 MAX_STOCK = 15                   # each item restocks with 1 to this many
 
 # (name, price, description). The panel pictures show these prices, so change both together.
@@ -2339,9 +2665,9 @@ ITEMS = [
     ("Early Updates", 220, "See new features first."),
     ("Marry Piro", 40, "Server marriage with Piro."),
     ("Prestige Items", 150, "Rare rewards for legends."),
-    ("Junior Moderator", 100, "Moderator role with timeout permission."),
-    ("Senior Moderator", 150, "Moderator role with timeout and message management."),
-    ("Head Moderator", 200, "Moderator role with timeout and kick permissions."),
+    ("Junior Moderator", 175, "Moderator role with timeout permission."),
+    ("Senior Moderator", 225, "Moderator role with timeout and message management."),
+    ("Head Moderator", 275, "Moderator role with timeout and kick permissions."),
     ("Raid Manager", 250, "Role for managing raid events."),
 ]
 # Roles the bot creates. Staff give them out from the ticket, so nobody gets powers unchecked.
@@ -2509,6 +2835,9 @@ def side_picture(folder, pick, side):
     return result
 
 
+REPRICED = {"Junior Moderator", "Senior Moderator", "Head Moderator"}
+
+
 def draw_panel(picks, amounts, sale=False):
     """Builds the panel for two items and writes the quantities. Returns PNG bytes."""
     folder = Path(__file__).parent
@@ -2528,6 +2857,14 @@ def draw_panel(picks, amounts, sale=False):
         draw.text((x, 420), stock_label(amount), font=value,
                   fill=(56, 36, 18) if amount else (139, 44, 30), anchor="mm")
 
+    if not sale:  # the art still shows the old moderator prices, so draw over them
+        for item, info_x, art_x in ((left_item, 593, 245), (right_item, 1006, 1354)):
+            if ITEMS[item][0] not in REPRICED:
+                continue
+            for x, y, width, size in ((info_x, 331, 105, 31), (art_x, 716, 150, 40)):
+                draw.rectangle((x - width, y - 22, x + width, y + 22), fill=image.getpixel((x - width - 4, y)))
+                draw.text((x, y), f"{ITEMS[item][1]} RC", fill=(139, 44, 30), anchor="mm",
+                          font=ImageFont.truetype(str(folder / "font_extrabold.ttf"), size))
     if sale:
         # (item, x of info card price, x of big price under the art)
         for item, info_x, art_x in ((left_item, 593, 245), (right_item, 1006, 1354)):
@@ -2723,33 +3060,58 @@ async def purchase(guild_id, user_id, index, quantity, period, price):
     if after is None:
         return "stock", None
 
-    row, paid, order = None, 0, uuid.uuid4().hex
-    at = datetime.now(timezone.utc)
+    order, at = uuid.uuid4().hex, datetime.now(timezone.utc)
+    infinite = (await balances.find_one(key) or {}).get("infinite", False)
+    local, remote, pending = 0, 0, None
     try:
-        row = await balances.find_one_and_update(
-            {**key, "$or": [{"infinite": True}, {"rc": {"$gte": total}}]},
-            [{"$set": {"rc": {"$cond": [{"$eq": ["$infinite", True]}, "$rc", {"$subtract": ["$rc", total]}]}}}],
-            return_document=ReturnDocument.AFTER)
-        if row is None:
-            await stock.update_one(item, {"$inc": {"left": quantity}})
-            return "poor", None
-
-        infinite = row.get("infinite", False)
-        paid = 0 if infinite else total
+        if not infinite:
+            have = {"$max": [{"$ifNull": ["$rc", 0]}, 0]}
+            row = await balances.find_one_and_update(
+                key, [{"$set": {"taken": {"$min": [have, total]}}},
+                      {"$set": {"rc": {"$subtract": [{"$ifNull": ["$rc", 0]}, "$taken"]}}}],
+                upsert=True, return_document=ReturnDocument.AFTER)
+            local = row["taken"]
+            remote = total - local
+        if remote:
+            charged = False
+            if use_api():
+                pending = {"_id": order, "userId": str(user_id), "amount": remote, "at": at}
+                await shop_orders.insert_one(pending)
+                charged, _ = await api_change("purchase", user_id, remote, order, f"{quantity} x {name}")
+            if not charged:
+                if pending:
+                    await shop_orders.delete_one({"_id": order})
+                await balances.update_one(key, {"$inc": {"rc": local}})
+                await stock.update_one(item, {"$inc": {"left": quantity}})
+                return "poor", None
         # one record per unit, so each can be redeemed on its own
         await purchases.insert_many([
             {**key, "item": name, "price": 0 if infinite else price, "order": order,
              "redeemed": False, "at": at} for _ in range(quantity)])
     except Exception:  # undo whatever was already taken
         await purchases.delete_many({"order": order})
-        if paid:
-            await balances.update_one(key, {"$inc": {"rc": paid}})
+        if local:
+            await balances.update_one(key, {"$inc": {"rc": local}})
         await stock.update_one(item, {"$inc": {"left": quantity}})
+        if pending:
+            try:
+                await undo_order(pending)
+            except Exception as error:  # settle_orders tries again later
+                print(f"Order {order} still needs a refund:", error)
         raise
-    await write_log({**key, "item": name, "quantity": quantity}, -paid, row["rc"], user_id)
+    paid = 0 if infinite else total
+    balance = "∞"
+    try:
+        if pending:
+            await shop_orders.delete_one({"_id": order})
+        if not infinite:
+            balance = (await get_wallet(guild_id, user_id))[0]
+    except Exception as error:  # the purchase itself is done
+        print("After purchase:", error)
+        balance = "?"
+    await write_log({**key, "item": name, "quantity": quantity}, -paid, balance, user_id)
     return "ok", {"item": name, "quantity": quantity, "price": price, "paid": paid, "sale": sale,
-                  "balance": "∞" if row.get("infinite", False) else row["rc"],
-                  "left": after["left"], "order": order, "at": at}
+                  "balance": balance, "left": after["left"], "order": order, "at": at}
 
 
 # Items bought and not redeemed yet
