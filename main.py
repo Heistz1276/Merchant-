@@ -1273,8 +1273,16 @@ async def is_blacklisted(guild_id, user_id):
     return await blacklist.find_one({"guildId": str(guild_id), "userId": str(user_id)}) is not None
 
 
+ready_guilds = set()  # servers where /set-up has been run
+
+
 async def allowed(interaction):
-    """False (after telling them) if this person is blacklisted."""
+    """False (after telling them) if the server isn't set up or this person is blacklisted."""
+    name = interaction.command.name if interaction.command else None
+    if interaction.guild_id and interaction.guild_id not in ready_guilds and name not in ("authorize", "set-up"):
+        await interaction.response.send_message(
+            "This server isn't set up yet. An owner must run /authorize, then /set-up.", ephemeral=True)
+        return False
     if interaction.guild_id and await is_blacklisted(interaction.guild_id, interaction.user.id):
         await interaction.response.send_message(BLACKLIST_MESSAGE, ephemeral=True)
         return False
@@ -1552,11 +1560,14 @@ async def setup_server(guild):
     steps += [("ticket category", ticket_category(guild)), ("VIP lounge", vip_role(guild)),
               (f"{MANAGER_ROLE} role", manager_role(guild))]
     steps += [(f"{name} role", staff_role(guild, name)) for name in STAFF_ROLES]
+    failed = []
     for label, step in steps:
         try:
             await step
         except Exception as error:
+            failed.append(label)
             print(f"Couldn't create the {label} in {guild.name}:", error)
+    return failed
 
 
 async def next_number(guild_id, kind):
@@ -1861,27 +1872,99 @@ def collect_raids(messages):
     return raids
 
 
-async def award_raid(guild_id, message):
-    if not message.author.bot or not (read_raid(message) or only_pings(message)):
-        return
-    nearby = [m async for m in message.channel.history(limit=11, around=message)]
-    cutoff = await imported_at(guild_id)
-    added = 0
-    for raid, people in collect_raids(sorted(nearby, key=lambda m: m.id)).items():
-        card = [m for m in nearby if (read_raid(m) or (None,))[0] == raid]
-        if cutoff and card[0].created_at < cutoff:
-            continue
-        for user_id in people:
-            added += await give_raid_coin(guild_id, user_id, raid)
-    if added:
-        print(f"Gave {added * RAID_COINS} raid coins")
-        await run_autopay(guild_id)
-
-
 async def imported_at(guild_id):
     """If totals were ever imported, raids before that are already paid."""
     when = (await settings.find_one({"guildId": str(guild_id)}) or {}).get("imported_at")
     return when.replace(tzinfo=timezone.utc) if when else None
+
+
+# ==================== raid coins from the crusher's tickets (paid the moment someone joins)
+CRUSHER_ID = 1470577242676531372
+TICKET_RAIDS_CATEGORY = 1570834279242530836
+HELP_CONFIRMED = re.compile(r"<@!?(\d+)>\W*has confirmed for help", re.IGNORECASE)
+BOOST_ITEM = "2x RC Boost"
+BOOST_MINUTES = 30
+
+
+async def tickets_since(guild_id):
+    """When ticket rewards began here. MVP messages after this are never paid again."""
+    key = {"guildId": str(guild_id)}
+    await settings.update_one(
+        {**key, "tickets_since": {"$exists": False}}, {"$set": {"tickets_since": datetime.now(timezone.utc)}})
+    when = (await settings.find_one(key) or {}).get("tickets_since")
+    return when.replace(tzinfo=timezone.utc) if when else datetime.now(timezone.utc)
+
+
+async def add_boost(guild_id, user_id):
+    """Each redeem adds 30 minutes on top of what is left. Returns when it ends."""
+    now = datetime.now(timezone.utc)
+    row = await balances.find_one_and_update(
+        {"guildId": str(guild_id), "userId": str(user_id)},
+        [{"$set": {
+            "boostStart": {"$cond": [{"$gt": ["$boostUntil", now]}, "$boostStart", now]},
+            "boostUntil": {"$add": [{"$max": ["$boostUntil", now]}, BOOST_MINUTES * 60_000]}}}],
+        upsert=True, return_document=ReturnDocument.AFTER)
+    return row["boostUntil"].replace(tzinfo=timezone.utc)
+
+
+def coins_for(row, at):
+    """2x if the boost was running when they joined."""
+    start, end = row.get("boostStart"), row.get("boostUntil")
+    if start and end and start.replace(tzinfo=timezone.utc) <= at < end.replace(tzinfo=timezone.utc):
+        return RAID_COINS * 2
+    return RAID_COINS
+
+
+def joined_ids(message):
+    if message.author.id != CRUSHER_ID or getattr(message.channel, "category_id", None) != TICKET_RAIDS_CATEGORY:
+        return set()
+    words = re.sub(r"[*_`]", "", message_text(message))
+    return {int(i) for i in HELP_CONFIRMED.findall(words)}
+
+
+async def give_ticket_coins(guild_id, user_id, ticket_id, at):
+    """Once per person per ticket. Returns the coins added."""
+    key = {"guildId": str(guild_id), "userId": str(user_id)}
+    async with raid_lock:
+        for _ in range(2):
+            amount = coins_for(await balances.find_one(key) or {}, at)
+            try:
+                row = await balances.find_one_and_update(
+                    {**key, "tickets": {"$ne": ticket_id}},
+                    {"$inc": {"rc": amount}, "$addToSet": {"tickets": ticket_id}},
+                    upsert=True, return_document=ReturnDocument.AFTER)
+            except DuplicateKeyError:
+                continue
+            await write_log({**key, "ticket": ticket_id}, amount, row["rc"], "ticket")
+            return amount
+    return 0
+
+
+async def award_ticket(message):
+    guild = message.guild
+    if not guild or guild.id not in ready_guilds:
+        return
+    people = joined_ids(message)
+    if not people or message.created_at < await tickets_since(guild.id):
+        return
+    added = 0
+    for user_id in people:
+        added += await give_ticket_coins(guild.id, user_id, message.channel.id, message.created_at)
+    if added:
+        print(f"Gave {added} raid coins in #{message.channel.name}")
+        await run_autopay(guild.id)
+
+
+async def catch_up_tickets(guild):
+    """Pays joins that happened while the bot was offline."""
+    since = await tickets_since(guild.id)
+    category = guild.get_channel(TICKET_RAIDS_CATEGORY)
+    for channel in category.text_channels if category else []:
+        try:
+            async for message in channel.history(limit=None, after=since, oldest_first=True):
+                await award_ticket(message)
+        except Exception as error:
+            print(f"Couldn't check #{channel.name}:", error)
 
 
 class Merchant(discord.Client):
@@ -1897,6 +1980,8 @@ class Merchant(discord.Client):
     async def setup_hook(self):
         await connect(os.environ["MONGODB_URI"])  # database before commands
         await load_restock_times()
+        async for row in settings.find({"set_up": True}):
+            ready_guilds.add(int(row["guildId"]))
         await repair_empty_stock()
         await self.load_emojis()
         self.add_dynamic_items(StoreBuy, StoreAutopay, StorePolicy, TicketDelete)  # panel buttons keep working after a restart
@@ -1939,15 +2024,13 @@ class Merchant(discord.Client):
     async def on_ready(self):
         print(f"Logged in as {self.user}")
         for guild in self.guilds:
+            if guild.id not in ready_guilds:
+                continue
             await setup_server(guild)
+            await catch_up_tickets(guild)
             if guild.id not in self.reposted:  # on_ready also runs after reconnects
                 self.reposted.add(guild.id)
                 await post_panel(guild, force=True)
-
-    async def on_guild_join(self, guild):
-        await setup_server(guild)
-        self.reposted.add(guild.id)
-        await post_panel(guild, force=True)
 
     # If someone deletes the store panel, put it back
     async def on_raw_message_delete(self, payload):
@@ -1970,25 +2053,23 @@ class Merchant(discord.Client):
             await log_ticket_delete(channel.guild, ticket, "Removed by hand in Discord")
 
     # Text commands: "check bal", "m bal", "m give @user 1rc", "m infinite @user"
-    # MVP messages that are edited after posting are counted too
+    # crusher may fill in its card by editing it
     async def on_raw_message_edit(self, payload):
-        if payload.channel_id != RAID_CHANNEL or not payload.guild_id:
+        channel = self.get_channel(payload.channel_id)
+        if getattr(channel, "category_id", None) != TICKET_RAIDS_CATEGORY:
             return
         try:
-            channel = self.get_channel(payload.channel_id) or await self.fetch_channel(payload.channel_id)
-            message = await channel.fetch_message(payload.message_id)
-            if message.author != self.user:
-                await award_raid(payload.guild_id, message)
+            await award_ticket(await channel.fetch_message(payload.message_id))
         except Exception as error:
-            print("Raid edit failed (use /load):", error)
+            print("Ticket edit failed:", error)
 
     async def on_message(self, message):
-        if message.guild and message.channel.id == RAID_CHANNEL and message.author != self.user:
+        if message.author.id == CRUSHER_ID:
             try:
-                await award_raid(message.guild.id, message)
+                await award_ticket(message)
             except Exception as error:
-                print("Raid reward failed (use /load):", error)
-        if message.author.bot or not message.guild:
+                print("Ticket reward failed:", error)
+        if message.author.bot or not message.guild or message.guild.id not in ready_guilds:
             return
         fun = message.content.strip().lower()
         command = parse_text(message.content)
@@ -2103,7 +2184,7 @@ async def load(interaction: discord.Interaction):
         return
     try:
         after = await imported_at(interaction.guild_id)
-        history = [m async for m in channel.history(limit=None, after=after, oldest_first=True)]
+        history = [m async for m in channel.history(limit=None, after=after, before=await tickets_since(interaction.guild_id), oldest_first=True)]
         raids = collect_raids(history)
     except discord.Forbidden:
         await interaction.followup.send(
@@ -2188,6 +2269,45 @@ async def spoil(interaction: discord.Interaction, amount: app_commands.Range[int
         f"Give **{amount} RC** to every member (bots skipped)?", view=SpoilConfirm(amount), ephemeral=True)
 
 
+@client.tree.command(name="authorize", description="Allow this server to use the bot (owner only)")
+@app_commands.guild_only()
+async def authorize(interaction: discord.Interaction):
+    if not is_owner(interaction.user.id):
+        await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
+        return
+    await settings.update_one(
+        {"guildId": str(interaction.guild_id)}, {"$set": {"authorized": True}}, upsert=True)
+    await interaction.response.send_message("✅ Server authorized. Now run /set-up.", ephemeral=True)
+
+
+@client.tree.command(name="set-up", description="Create the bot's channels and roles (owner only)")
+@app_commands.guild_only()
+async def set_up(interaction: discord.Interaction):
+    if not is_owner(interaction.user.id):
+        await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
+        return
+    key = {"guildId": str(interaction.guild_id)}
+    if not (await settings.find_one(key) or {}).get("authorized"):
+        await interaction.response.send_message("Run /authorize first.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    guild = interaction.guild
+    failed = await setup_server(guild)
+    ready_guilds.add(guild.id)
+    await post_panel(guild, force=True)
+    if not await panels.find_one(key):
+        failed.append("store panel")
+    if failed:
+        ready_guilds.discard(guild.id)
+        await interaction.followup.send(
+            f"⚠️ Couldn't create: {', '.join(failed)}. Give me Manage Channels and Manage Roles, "
+            "then run /set-up again.", ephemeral=True)
+        return
+    await settings.update_one(key, {"$set": {"set_up": True}})
+    await tickets_since(guild.id)
+    await interaction.followup.send("✅ Setup complete.", ephemeral=True)
+
+
 @client.tree.error
 async def on_tree_error(interaction, error):
     print(error)
@@ -2232,7 +2352,7 @@ STAFF_ROLES = {
     "Raid Manager": discord.Permissions(manage_events=True),
 }
 # These are handed out by the bot at once. Every other item opens a ticket.
-DIRECT_ITEMS = {"VIP Access", "Extra Backup"}
+DIRECT_ITEMS = {"VIP Access", "Extra Backup", "2x RC Boost"}
 
 # Which panel picture holds each item: left halves and right halves get mixed every week
 LEFT = [(0, 1), (8, 2), (2, 3), (5, 4), (7, 5), (10, 6), (12, 7)]   # (item, panel number)
@@ -2817,6 +2937,9 @@ async def use_item(interaction, name):
         if role:
             await member.add_roles(role, reason="Redeemed VIP Access")
             result = f"You now have {role.mention}. Enjoy the VIP lounge."
+        elif name == BOOST_ITEM:
+            ends = await add_boost(guild.id, member.id)
+            result = f"2x raid coins are on until <t:{int(ends.timestamp())}:t> (<t:{int(ends.timestamp())}:R>)."
         elif name == "Extra Backup":
             await balances.update_one({"guildId": str(guild.id), "userId": str(member.id)},
                                       {"$inc": {"extraBackups": 1}}, upsert=True)
@@ -3124,6 +3247,8 @@ async def store_channel(guild):
 async def post_panel(guild, force=False):
     """Posts a fresh panel in the store channel and removes the old one.
     Without force, only when this week's panel isn't there yet."""
+    if guild.id not in ready_guilds:
+        return
     try:
         channel = await store_channel(guild)
         async with panel_lock:
