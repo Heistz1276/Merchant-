@@ -2073,7 +2073,10 @@ async def give_ticket_coins(guild_id, user_id, ticket_id, at):
     key = {"guildId": str(guild_id), "userId": str(user_id)}
     async with raid_lock:
         for _ in range(2):
-            amount = coins_for(await balances.find_one(key) or {}, at)
+            # crusher already pays the raid coin, so only the boost bonus is added here
+            amount = coins_for(await balances.find_one(key) or {}, at) - RAID_COINS
+            if not amount:
+                return 0
             try:
                 row = await balances.find_one_and_update(
                     {**key, "tickets": {"$ne": ticket_id}},
@@ -2305,95 +2308,6 @@ async def set_rc(interaction: discord.Interaction, user: discord.User,
         await set_text(interaction.guild_id, user.id, amount, interaction.user.id),
         ephemeral=True)
     await run_autopay(interaction.guild_id, user.id)
-
-
-class LoadConfirm(discord.ui.View):
-    def __init__(self, raids):
-        super().__init__(timeout=600)
-        self.raids, self.done = raids, False
-
-    async def interaction_check(self, interaction):
-        return is_owner(interaction.user.id) and await allowed(interaction)
-
-    @discord.ui.button(label="Add the coins", style=discord.ButtonStyle.success)
-    async def confirm(self, interaction, button):
-        if self.done:
-            return
-        self.done = True
-        await interaction.response.edit_message(content="Adding coins, please wait...", view=None)
-        added = 0
-        try:
-            for raid, people in sorted(self.raids.items()):
-                for user_id in people:
-                    added += await give_raid_coin(interaction.guild_id, user_id, raid)
-        except Exception as error:
-            print("Load failed:", error)
-            await interaction.edit_original_response(
-                content=f"⚠️ Stopped after {added} coins. Run /load again; nothing gets added twice.")
-            return
-        await interaction.edit_original_response(content=f"✅ Added {added * RAID_COINS} Raid Coins.")
-        await run_autopay(interaction.guild_id)
-
-
-@client.tree.command(name="load", description="Give Raid Coins for past raids (owner only)")
-@app_commands.guild_only()
-async def load(interaction: discord.Interaction):
-    if not is_owner(interaction.user.id):
-        await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
-        return
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    channel = interaction.guild.get_channel(RAID_CHANNEL)
-    if channel is None:
-        await interaction.followup.send(
-            "I can't find the raid channel here. Check that I can see it.", ephemeral=True)
-        return
-    try:
-        after = await imported_at(interaction.guild_id)
-        history = [m async for m in channel.history(limit=None, after=after, before=await tickets_since(interaction.guild_id), oldest_first=True)]
-        raids = collect_raids(history)
-    except discord.Forbidden:
-        await interaction.followup.send(
-            "I need View Channel and Read Message History in the raid channel.", ephemeral=True)
-        return
-    if not raids:
-        await interaction.followup.send("I found no raid MVP messages.", ephemeral=True)
-        return
-
-    # only count what hasn't been paid yet
-    paid = {}
-    async for row in balances.find({"guildId": str(interaction.guild_id)}):
-        paid[int(row["userId"])] = set(row.get("raids", []))
-    new = {}
-    for raid, people in raids.items():
-        for user_id in people:
-            if raid not in paid.get(user_id, set()):
-                new[user_id] = new.get(user_id, 0) + 1
-
-    sizes = [len(people) for people in raids.values()]
-    total = {}
-    for people in raids.values():
-        for user_id in people:
-            total[user_id] = total.get(user_id, 0) + 1
-    gaps = sorted(set(range(min(raids), max(raids) + 1)) - set(raids))
-    lines = ["NAME, USER ID, RAIDS FOUND, ALREADY PAID, COINS TO ADD"]
-    for user_id, count in sorted(total.items(), key=lambda pair: -pair[1]):
-        member = interaction.guild.get_member(user_id) or client.get_user(user_id)
-        lines.append(f"{member.display_name if member else 'unknown'}, {user_id}, {count}, "
-                     f"{count - new.get(user_id, 0)}, {new.get(user_id, 0) * RAID_COINS}")
-    lines.append("\nRAID NUMBERS WITH NO MVP MESSAGE")
-    lines.append(", ".join(map(str, gaps)) or "none")
-    lines.append("\nPEOPLE FOUND IN EACH RAID")
-    lines += [f"#{raid}: {len(people)}" for raid, people in sorted(raids.items())]
-    report = discord.File(io.BytesIO("\n".join(lines).encode()), filename="raid_preview.txt")
-    summary = (f"Found **{len(raids)}** raids (#{min(raids)} to #{max(raids)}), "
-               f"**{min(sizes)} to {max(sizes)}** people in each.\n"
-               f"To add: **{sum(new.values()) * RAID_COINS}** coins to **{len(new)}** people.\n"
-               f"**{len(gaps)}** raid numbers have no message.\n"
-               "Check the file before you press the button.")
-    if channel.category_id != RAID_CATEGORY:
-        summary += "\n⚠️ This channel isn't in the category you gave me."
-    extra = {"view": LoadConfirm(raids)} if new else {}
-    await interaction.followup.send(summary, file=report, ephemeral=True, **extra)
 
 
 class SpoilConfirm(discord.ui.View):
