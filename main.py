@@ -4676,4 +4676,28 @@ async def remove_trust(interaction: discord.Interaction, user: discord.User):
     await change_trust(interaction, user, False)
 
 
+# A Render Web Service must answer on a port, or the deploy fails
+def keep_port_open():
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Ping(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"OK")
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), Ping)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
+if os.getenv("PORT"):
+    keep_port_open()
 client.run(os.environ["DISCORD_TOKEN"])
