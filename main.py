@@ -173,6 +173,14 @@ async def transfer_rc(guild_id, from_id, to_id, amount, limit):
 PREFIX = "m"
 
 
+trusted = {}  # server id -> ids of trusted members
+
+
+def has_access(guild_id, user_id):
+    """Owners everywhere, trusted members in their own server."""
+    return is_owner(user_id) or user_id in trusted.get(guild_id, set())
+
+
 def is_owner(user_id):
     owners = [i.strip() for i in os.getenv("OWNER_ID", "").split(",")]
     return str(user_id) in owners
@@ -1871,7 +1879,7 @@ async def close_ticket(channel_id):
 
 
 async def is_staff(interaction):
-    if is_owner(interaction.user.id) or interaction.permissions.manage_channels:
+    if has_access(interaction.guild_id, interaction.user.id) or interaction.permissions.manage_channels:
         return True
     saved = await settings.find_one({"guildId": str(interaction.guild_id)}) or {}
     return interaction.user.get_role(saved.get("manager_role", 0)) is not None
@@ -2131,6 +2139,8 @@ class Merchant(discord.Client):
         await load_restock_times()
         async for row in settings.find({"set_up": True}):
             ready_guilds.add(int(row["guildId"]))
+        async for row in settings.find({"trusted": {"$exists": True}}):
+            trusted[int(row["guildId"])] = {int(i) for i in row["trusted"]}
         await repair_empty_stock()
         await self.load_emojis()
         self.add_dynamic_items(StoreBuy, StoreAutopay, StorePolicy, TicketDelete)  # panel buttons keep working after a restart
@@ -2233,7 +2243,11 @@ class Merchant(discord.Client):
                 await award_ticket(message)
             except Exception as error:
                 print("Ticket reward failed:", error)
-        if message.author.bot or not message.guild or message.guild.id not in ready_guilds:
+        if message.author.bot or not message.guild:
+            return
+        if await text_command(message):
+            return
+        if message.guild.id not in ready_guilds:
             return
         try:
             await quest_message(message)
@@ -2266,7 +2280,7 @@ class Merchant(discord.Client):
                     user = discord.utils.get(message.mentions, id=target_id) or await self.fetch_user(target_id)
                 name = discord.utils.escape_markdown(user.display_name)
                 reply = await balance_text(message.guild.id, user.id, name, user.id == message.author.id)
-            elif not is_owner(message.author.id):
+            elif not has_access(message.guild.id, message.author.id):
                 reply = "❌ Only the owner can do that."
             elif action == "infinite_usage":
                 reply = f"Use: `{PREFIX} infinite @user` or `{PREFIX} infinite @user off`"
@@ -2300,7 +2314,7 @@ async def balance(interaction: discord.Interaction, user: discord.User = None):
 @app_commands.guild_only()
 async def set_rc(interaction: discord.Interaction, user: discord.User,
                  amount: app_commands.Range[int, 0, 1_000_000_000]):
-    if not is_owner(interaction.user.id):
+    if not has_access(interaction.guild_id, interaction.user.id):
         await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)  # only you can see the reply
@@ -2316,7 +2330,7 @@ class SpoilConfirm(discord.ui.View):
         self.amount, self.done = amount, False
 
     async def interaction_check(self, interaction):
-        return is_owner(interaction.user.id) and await allowed(interaction)
+        return has_access(interaction.guild_id, interaction.user.id) and await allowed(interaction)
 
     @discord.ui.button(label="Yes, give everyone", style=discord.ButtonStyle.success)
     async def confirm(self, interaction, button):
@@ -2330,7 +2344,7 @@ class SpoilConfirm(discord.ui.View):
             UpdateOne({"guildId": str(guild.id), "userId": str(user_id)},
                       {"$inc": {"rc": self.amount}}, upsert=True)
             for user_id in people])
-        await write_log({"guildId": str(guild.id), "userId": "everyone", "members": len(people)},
+        await write_log({"guildId": str(guild.id), "userId": "everyone", "members": len(people), "ids": people},
                         self.amount, None, interaction.user.id)
         await interaction.channel.send(
             f"{emoji()} | Everyone got **{self.amount} RC**! ({len(people)} members)")
@@ -2341,7 +2355,7 @@ class SpoilConfirm(discord.ui.View):
 @app_commands.describe(amount="Coins for each member")
 @app_commands.guild_only()
 async def spoil(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100000]):
-    if not is_owner(interaction.user.id):
+    if not has_access(interaction.guild_id, interaction.user.id):
         await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
         return
     await interaction.response.send_message(
@@ -2351,7 +2365,7 @@ async def spoil(interaction: discord.Interaction, amount: app_commands.Range[int
 @client.tree.command(name="authorize", description="Allow this server to use the bot (owner only)")
 @app_commands.guild_only()
 async def authorize(interaction: discord.Interaction):
-    if not is_owner(interaction.user.id):
+    if not has_access(interaction.guild_id, interaction.user.id):
         await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
         return
     await settings.update_one(
@@ -2362,7 +2376,7 @@ async def authorize(interaction: discord.Interaction):
 @client.tree.command(name="set-up", description="Create the bot's channels and roles (owner only)")
 @app_commands.guild_only()
 async def set_up(interaction: discord.Interaction):
-    if not is_owner(interaction.user.id):
+    if not has_access(interaction.guild_id, interaction.user.id):
         await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
         return
     key = {"guildId": str(interaction.guild_id)}
@@ -2395,7 +2409,7 @@ async def add_coins(guild_id, user_id, amount, reason):
 
 
 async def owner_only(interaction):
-    if is_owner(interaction.user.id):
+    if has_access(interaction.guild_id, interaction.user.id):
         return True
     await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
     return False
@@ -2546,6 +2560,244 @@ async def quest_message(message):
     await add_coins(message.guild.id, user.id, quest["reward"], "quest")
     await message.reply(f"🏆 {user.mention} wins **{quest['reward']} RC**!")
     await run_autopay(message.guild.id)
+
+
+async def undo_spoil(guild, entry_id, by_id):
+    """Takes one spoil back. Returns False if it was already undone."""
+    entry = await logs.find_one_and_update(
+        {"_id": entry_id, "undone": {"$ne": True}}, {"$set": {"undone": True}})
+    if not entry:
+        return False
+    people = entry.get("ids")
+    if people is None:  # older spoil: everyone who was already in the server then
+        at = entry["at"].replace(tzinfo=timezone.utc)
+        people = [m.id async for m in guild.fetch_members(limit=None)
+                  if not m.bot and m.joined_at and m.joined_at <= at]
+    amount = entry["amount"]
+    have = {"$ifNull": ["$rc", 0]}
+    if people:
+        await balances.bulk_write([
+            UpdateOne({"guildId": str(guild.id), "userId": str(user_id)},
+                      [{"$set": {"rc": {"$max": [0, {"$subtract": [have, amount]}]}}}])
+            for user_id in people])
+    await write_log({"guildId": str(guild.id), "userId": "spoil-undo", "members": len(people)},
+                    -amount, None, by_id)
+    return True
+
+
+class SpoilUndo(discord.ui.View):
+    def __init__(self, entries):
+        super().__init__(timeout=300)
+        self.ids = {str(e["_id"]): e["_id"] for e in entries}
+        self.chosen, self.done = [], False
+        self.pick.options = [discord.SelectOption(
+            label=f"{e['amount']} RC to {e.get('members', '?')} members", value=str(e["_id"]),
+            description=e["at"].strftime("%d %b %Y, %H:%M UTC")) for e in entries]
+        self.pick.max_values = len(entries)
+
+    async def interaction_check(self, interaction):
+        return has_access(interaction.guild_id, interaction.user.id) and await allowed(interaction)
+
+    @discord.ui.select(placeholder="Choose the spoils to remove")
+    async def pick(self, interaction, select):
+        self.chosen = list(select.values)
+        await interaction.response.defer()
+
+    async def run(self, interaction, keys):
+        if self.done:
+            return
+        self.done = True
+        await interaction.response.edit_message(content="Removing...", view=None)
+        count = 0
+        try:
+            for key in keys:
+                count += await undo_spoil(interaction.guild, self.ids[key], interaction.user.id)
+        except Exception as error:
+            print("Spoil undo failed:", error)
+            await interaction.message.edit(content=f"⚠️ Something failed after {count} spoil(s). Check balances.")
+            return
+        await interaction.message.edit(content=f"✅ Removed {count} spoil(s).")
+
+    @discord.ui.button(label="Remove selected", style=discord.ButtonStyle.danger)
+    async def selected(self, interaction, button):
+        if not self.chosen:
+            await interaction.response.send_message("Choose from the list first.", ephemeral=True)
+            return
+        await self.run(interaction, self.chosen)
+
+    @discord.ui.button(label="Remove all listed", style=discord.ButtonStyle.secondary)
+    async def every(self, interaction, button):
+        await self.run(interaction, list(self.ids))
+
+
+@client.tree.command(name="good", description="Take back a /spoil (owner or trusted)")
+@app_commands.guild_only()
+async def good(interaction: discord.Interaction):
+    if not await owner_only(interaction):
+        return
+    query = {"guildId": str(interaction.guild_id), "userId": "everyone", "undone": {"$ne": True}}
+    entries = [e async for e in logs.find(query).sort("at", -1).limit(25)]
+    if not entries:
+        await interaction.response.send_message("There are no spoils to remove.", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        "Newest first. Coins already spent can't go below 0.", view=SpoilUndo(entries), ephemeral=True)
+
+
+async def change_trust(interaction, user, add):
+    if not is_owner(interaction.user.id):
+        await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
+        return
+    await settings.update_one(
+        {"guildId": str(interaction.guild_id)},
+        {"$addToSet" if add else "$pull": {"trusted": str(user.id)}}, upsert=True)
+    people = trusted.setdefault(interaction.guild_id, set())
+    people.add(user.id) if add else people.discard(user.id)
+    await interaction.response.send_message(
+        f"<@{user.id}> is {'now' if add else 'no longer'} trusted.", ephemeral=True)
+
+
+@client.tree.command(name="trust", description="Let a member use staff commands (owner only)")
+@app_commands.guild_only()
+async def trust(interaction: discord.Interaction, user: discord.User):
+    await change_trust(interaction, user, True)
+
+
+# ==================== every slash command also works as "m <command>"
+PUBLIC_COMMANDS = {"ping", "balance", "inventory"}
+
+
+class TextInteraction:
+    """Lets a text message run a slash command."""
+
+    def __init__(self, message, command):
+        self.message, self.command, self.client = message, command, client
+        self.user, self.guild, self.channel = message.author, message.guild, message.channel
+        self.guild_id, self.channel_id = message.guild.id, message.channel.id
+        self.permissions = message.channel.permissions_for(message.author)
+        self.response = self.followup = self
+        self.answered = False
+
+    def is_done(self):
+        return self.answered
+
+    async def defer(self, **options):
+        self.answered = True
+
+    async def send(self, content=None, *, ephemeral=False, wait=False, thinking=False, **extra):
+        self.answered = True
+        extra.setdefault("allowed_mentions", discord.AllowedMentions.none())
+        if ephemeral and "file" in extra and "view" not in extra:  # private lists go to DMs
+            try:
+                sent = await self.user.send(content, **extra)
+                await self.message.reply("I sent it to your DMs.", mention_author=False)
+                return sent
+            except discord.Forbidden:
+                return await self.message.reply("Open your DMs so I can send it.", mention_author=False)
+        return await self.message.reply(content, mention_author=False, **extra)
+
+    send_message = send
+
+
+def text_commands():
+    """{"name" or "group name": command}"""
+    found = {}
+    for command in client.tree.get_commands():
+        if isinstance(command, app_commands.Group):
+            for sub_command in command.commands:
+                found[f"{command.name} {sub_command.name}"] = sub_command
+        else:
+            found[command.name] = command
+    return found
+
+
+def usage(name, command):
+    parts = [f"<{p.name}>" if p.required else f"[{p.name}]" for p in command.parameters]
+    return " ".join([PREFIX, name, *parts])
+
+
+async def read_arguments(message, command, rest):
+    """Turns the typed words into the command's options. None if something is wrong."""
+    kinds = discord.AppCommandOptionType
+    values, order = {}, {kinds.user: 0, kinds.channel: 1, kinds.boolean: 2, kinds.integer: 3,
+                         kinds.attachment: 4, kinds.string: 5}
+    patterns = {kinds.user: r"(?<!\S)(?:<@!?(\d+)>|(\d{15,20}))(?!\S)", kinds.channel: r"<#(\d+)>",
+                kinds.boolean: r"(?<!\S)(true|false|everyone)(?!\S)", kinds.integer: r"(?<!\S)(\d{1,10})(?!\S)"}
+    for option in sorted(command.parameters, key=lambda p: order[p.type]):
+        value = None
+        if option.type in patterns:
+            found = re.search(patterns[option.type], rest, re.IGNORECASE)
+            if found:
+                raw = next(g for g in found.groups() if g)
+                rest = rest[:found.start()] + rest[found.end():]
+                if option.type == kinds.user:
+                    value = message.guild.get_member(int(raw)) or await client.fetch_user(int(raw))
+                elif option.type == kinds.channel:
+                    value = message.guild.get_channel(int(raw))
+                    if not isinstance(value, discord.TextChannel):
+                        return None
+                elif option.type == kinds.boolean:
+                    value = raw.lower() != "false"
+                else:
+                    value = int(raw)
+                    low, high = option.min_value, option.max_value
+                    if (low is not None and value < low) or (high is not None and value > high):
+                        return None
+        elif option.type == kinds.attachment:
+            value = message.attachments[0] if message.attachments else None
+        elif option.name == "reply_to":
+            value = str(message.reference.message_id) if message.reference else None
+        else:
+            value, rest = rest.strip() or None, ""
+            if value and option.max_value and len(value) > option.max_value:
+                return None
+        if value is not None:
+            values[option.name] = value
+        elif option.required:
+            return None
+    return None if rest.strip() else values
+
+
+async def text_command(message):
+    """Runs "m ..." commands. True if the message was one."""
+    words = message.content.split(maxsplit=2)
+    if len(words) < 2 or words[0].lower() != PREFIX:
+        return False
+    first = words[1].lower()
+    commands = text_commands()
+    if first == "help":
+        public = [f"`{PREFIX} bal [@user]`", f"`{PREFIX} give @user <amount>rc`", f"`{PREFIX} help`"]
+        staff = [f"`{PREFIX} infinite @user [off]`"]
+        for name, command in sorted(commands.items()):
+            if name != "balance":
+                (public if name in PUBLIC_COMMANDS else staff).append(f"`{usage(name, command)}`")
+        await message.reply("**Everyone**\n" + "\n".join(public) + "\n\n**Owner or trusted**\n"
+                            + "\n".join(staff) + f"\n-# `{PREFIX} trust` and `{PREFIX} remove trust` are owner only.",
+                            mention_author=False)
+        return True
+    name, rest = first, words[2] if len(words) > 2 else ""
+    if f"{first} {rest.split(maxsplit=1)[0].lower() if rest else ''}" in commands:
+        parts = rest.split(maxsplit=1)
+        name, rest = f"{first} {parts[0].lower()}", parts[1] if len(parts) > 1 else ""
+    if name == "balance" or name not in commands:  # "m bal", "m give" and "m infinite" are read elsewhere
+        return False
+    command = commands[name]
+    interaction = TextInteraction(message, command)
+    try:
+        if not await allowed(interaction):
+            return True
+        if name not in PUBLIC_COMMANDS and not has_access(message.guild.id, message.author.id):
+            await interaction.send("❌ Only the owner or trusted members can do that.")
+            return True
+        values = await read_arguments(message, command, rest)
+        if values is None:
+            await interaction.send(f"Use: `{usage(name, command)}`")
+            return True
+        await command.callback(interaction, **values)
+    except Exception as error:
+        print(f"Text command {name} failed:", error)
+        await message.reply(ERROR, mention_author=False)
+    return True
 
 
 @client.tree.error
@@ -3589,7 +3841,7 @@ async def before_midnight():
 @client.tree.command(name="paste", description="Post the Raid Store panel here (owner only)")
 @app_commands.guild_only()
 async def paste(interaction: discord.Interaction):
-    if not is_owner(interaction.user.id):
+    if not has_access(interaction.guild_id, interaction.user.id):
         await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
@@ -3735,7 +3987,7 @@ class StockAmount(discord.ui.Modal):
         self.add_item(self.amount)
 
     async def interaction_check(self, interaction):
-        return await allowed(interaction) and is_owner(interaction.user.id)
+        return await allowed(interaction) and has_access(interaction.guild_id, interaction.user.id)
 
     async def on_submit(self, interaction):
         typed = self.amount.value.strip()
@@ -3803,7 +4055,7 @@ class RestockView(GuardedView):
         return button
 
     async def interaction_check(self, interaction):
-        return await allowed(interaction) and is_owner(interaction.user.id)
+        return await allowed(interaction) and has_access(interaction.guild_id, interaction.user.id)
 
     @classmethod
     async def build(cls, guild_id, selected=(), note="", confirm_week=False):
@@ -3878,7 +4130,7 @@ class RestockView(GuardedView):
 @client.tree.command(name="restock", description="Open the shop's restock panel (owner only)")
 @app_commands.guild_only()
 async def restock(interaction: discord.Interaction):
-    if not is_owner(interaction.user.id):
+    if not has_access(interaction.guild_id, interaction.user.id):
         await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
@@ -4268,7 +4520,7 @@ remove_group = app_commands.Group(name="remove", description="Remove things (own
 
 @blacklist_group.command(name="add", description="Stop a member from using Merchant")
 async def blacklist_add(interaction: discord.Interaction, user: discord.User):
-    if not is_owner(interaction.user.id) or is_owner(user.id):
+    if not has_access(interaction.guild_id, interaction.user.id) or is_owner(user.id):
         await interaction.response.send_message(
             "Only the owner can do that, and owners can't be blacklisted.", ephemeral=True)
         return
@@ -4280,7 +4532,7 @@ async def blacklist_add(interaction: discord.Interaction, user: discord.User):
 
 @remove_group.command(name="blacklist", description="Let a blacklisted member use Merchant again")
 async def blacklist_remove(interaction: discord.Interaction, user: discord.User):
-    if not is_owner(interaction.user.id):
+    if not has_access(interaction.guild_id, interaction.user.id):
         await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
         return
     result = await blacklist.delete_one(owner_key(interaction.guild_id, user.id))
@@ -4339,7 +4591,7 @@ async def ping(interaction: discord.Interaction):
 @app_commands.guild_only()
 async def say(interaction: discord.Interaction, message: app_commands.Range[str, 1, 2000] = None,
               reply_to: str = None, attachment: discord.Attachment = None):
-    if not is_owner(interaction.user.id):
+    if not has_access(interaction.guild_id, interaction.user.id):
         await interaction.response.send_message("Only the owner can do that.", ephemeral=True)
         return
     if not message and not attachment:
@@ -4367,7 +4619,7 @@ async def say(interaction: discord.Interaction, message: app_commands.Range[str,
 @client.tree.command(name="use-backup", description="Use up one of a member's extra backups (owner only)")
 @app_commands.guild_only()
 async def use_backup(interaction: discord.Interaction, user: discord.User):
-    if not is_owner(interaction.user.id):
+    if not has_access(interaction.guild_id, interaction.user.id):
         await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True)
@@ -4383,7 +4635,7 @@ async def use_backup(interaction: discord.Interaction, user: discord.User):
 @app_commands.describe(user="Reset one person", everyone="Set to True to reset the whole server")
 @app_commands.guild_only()
 async def reset_rc_command(interaction: discord.Interaction, user: discord.User = None, everyone: bool = False):
-    if not is_owner(interaction.user.id):
+    if not has_access(interaction.guild_id, interaction.user.id):
         await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
         return
     if (user is None) != everyone:  # exactly one of the two
@@ -4392,6 +4644,11 @@ async def reset_rc_command(interaction: discord.Interaction, user: discord.User 
     await interaction.response.defer(ephemeral=True)
     count = await reset_rc(interaction.guild_id, interaction.user.id, user.id if user else None)
     await interaction.followup.send(f"Reset {count} balance(s) to 0 RC.", ephemeral=True)
+
+
+@remove_group.command(name="trust", description="Remove a trusted member (owner only)")
+async def remove_trust(interaction: discord.Interaction, user: discord.User):
+    await change_trust(interaction, user, False)
 
 
 client.run(os.environ["DISCORD_TOKEN"])
