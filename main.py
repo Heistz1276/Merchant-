@@ -1400,10 +1400,160 @@ async def award_raid(guild_id, message):
     if not found:
         return
     raid, people = found
+    cutoff = await imported_at(guild_id)
+    if cutoff and message.created_at < cutoff.replace(tzinfo=timezone.utc):
+        return
     added = [user_id for user_id in people if await give_raid_coin(guild_id, user_id, raid)]
     if added:
         print(f"Raid #{raid}: gave {RAID_COINS} RC to {len(added)} people")
         await run_autopay(guild_id)
+
+
+# ==================== import totals from the crusher's leaderboard
+BOARD_ROW = re.compile(r"(?:<@!?(\d+)>|@([\w.\-]+))[`*]*[\W_]{0,12}?Helps\W{0,6}(\d+)", re.IGNORECASE)
+boards = {}  # leaderboard message id -> what has been read so far
+
+
+async def imported_at(guild_id):
+    """Raids posted before this are already inside the imported totals."""
+    return (await settings.find_one({"guildId": str(guild_id)}) or {}).get("imported_at")
+
+
+def page_of(message):
+    labels = []
+
+    def walk(item):
+        labels.append(getattr(item, "label", None))
+        for child in getattr(item, "children", None) or []:
+            walk(child)
+
+    for component in message.components:
+        walk(component)
+    for label in labels:
+        match = re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*", label or "")
+        if match:
+            return int(match.group(1)), int(match.group(2))
+    return None
+
+
+def read_page(board, message):
+    rows = BOARD_ROW.findall(message_text(message))
+    for user_id, name, helps in rows:
+        who_is = int(user_id) if user_id else name.lower()
+        if who_is != "unknown-user":
+            board["helps"][who_is] = int(helps)
+    page = page_of(message)
+    if page and rows:
+        board["pages"].add(page[0])
+        board["total"] = page[1]
+
+
+async def find_ids(guild, helps):
+    """Turns usernames into user ids. Returns ({id: helps}, names not found)."""
+    found, missing = {}, []
+    for who_is, count in helps.items():
+        if isinstance(who_is, int):
+            found[who_is] = count
+            continue
+        member = discord.utils.get(guild.members, name=who_is)
+        if member is None:
+            matches = await guild.query_members(query=who_is, limit=100)
+            member = discord.utils.get(matches, name=who_is)
+            await asyncio.sleep(0.6)  # Discord limits how fast we can search
+        if member:
+            found[member.id] = count
+        else:
+            missing.append(who_is)
+    return found, missing
+
+
+async def coins_owed(guild_id, found):
+    """Helps minus what this person already got from raids and earlier imports."""
+    rows = {}
+    async for row in balances.find({"guildId": str(guild_id)}):
+        rows[int(row["userId"])] = row
+    owed = {}
+    for user_id, helps in found.items():
+        row = rows.get(user_id, {})
+        had = len(row.get("raids", [])) * RAID_COINS + row.get("imported", 0)
+        if helps * RAID_COINS > had:
+            owed[user_id] = helps * RAID_COINS - had
+    return owed
+
+
+class OwnerView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=3600)
+
+    async def interaction_check(self, interaction):
+        return is_owner(interaction.user.id) and await allowed(interaction)
+
+
+class ImportApply(OwnerView):
+    def __init__(self, found):
+        super().__init__()
+        self.found, self.done = found, False
+
+    @discord.ui.button(label="Add the coins", style=discord.ButtonStyle.success)
+    async def apply(self, interaction, button):
+        if self.done:
+            return
+        self.done = True
+        await interaction.response.edit_message(content="Adding coins, please wait...", view=None)
+        guild_id = interaction.guild_id
+        async with raid_lock:
+            await settings.update_one(
+                {"guildId": str(guild_id)}, {"$set": {"imported_at": datetime.now(timezone.utc)}}, upsert=True)
+            owed = await coins_owed(guild_id, self.found)  # worked out again, so never added twice
+            for user_id, amount in owed.items():
+                key = {"guildId": str(guild_id), "userId": str(user_id)}
+                row = await balances.find_one_and_update(
+                    key, {"$inc": {"rc": amount, "imported": amount}},
+                    upsert=True, return_document=ReturnDocument.AFTER)
+                await write_log({**key, "import": True}, amount, row["rc"], interaction.user.id)
+        await interaction.message.edit(content=f"✅ Added {sum(owed.values())} Raid Coins to {len(owed)} people.")
+        await run_autopay(guild_id)
+
+
+class ImportRead(OwnerView):
+    def __init__(self, message_id):
+        super().__init__()
+        self.message_id = message_id
+
+    def status(self):
+        board = boards[self.message_id]
+        missing = sorted(set(range(1, board["total"] + 1)) - board["pages"])
+        return (f"Read **{len(board['pages'])}/{board['total']}** pages, **{len(board['helps'])}** people.\n"
+                f"Pages still needed: {', '.join(map(str, missing[:20])) or 'none'}\n"
+                "Flip crusher's leaderboard with ▶, about one page a second.")
+
+    @discord.ui.button(label="Check progress", style=discord.ButtonStyle.secondary)
+    async def progress(self, interaction, button):
+        await interaction.response.edit_message(content=self.status(), view=self)
+
+    @discord.ui.button(label="Done, show preview", style=discord.ButtonStyle.primary)
+    async def preview(self, interaction, button):
+        await interaction.response.edit_message(
+            content="Matching names to members. This can take 10 minutes...", view=None)
+        board = boards.pop(self.message_id)
+        message = interaction.message
+        try:
+            found, missing = await find_ids(interaction.guild, board["helps"])
+            owed = await coins_owed(interaction.guild_id, found)
+        except Exception as error:
+            print("Import failed:", error)
+            await message.edit(content="⚠️ Import failed, nothing was added. Run /import again.")
+            return
+        lines = ["COINS TO ADD (user id, coins)"]
+        lines += [f"{user_id}  {amount}" for user_id, amount in sorted(owed.items(), key=lambda p: -p[1])]
+        lines.append("\nNOT FOUND IN THIS SERVER (name, helps)")
+        lines += [f"{name}  {board['helps'][name]}" for name in missing]
+        skipped = board["total"] - len(board["pages"])
+        await message.edit(
+            content=(f"To add: **{sum(owed.values())}** coins to **{len(owed)}** people. "
+                     f"{len(missing)} names not found, {skipped} pages not read."),
+            attachments=[discord.File(io.BytesIO("\n".join(lines).encode()), filename="import_preview.txt")],
+            view=ImportApply(found))
 
 
 class Merchant(discord.Client):
@@ -1493,6 +1643,17 @@ class Merchant(discord.Client):
     # Text commands: "check bal", "m bal", "m give @user 1rc", "m infinite @user"
     # MVP messages that are edited after posting are counted too
     async def on_raw_message_edit(self, payload):
+        board = boards.get(payload.message_id)
+        if board is not None:
+            try:
+                message = getattr(payload, "message", None)
+                if message is None:
+                    channel = self.get_channel(payload.channel_id)
+                    message = await channel.fetch_message(payload.message_id)
+                read_page(board, message)
+            except Exception as error:
+                print("Leaderboard page failed:", error)
+            return
         if payload.channel_id != RAID_CHANNEL or not payload.guild_id:
             return
         try:
@@ -1624,7 +1785,10 @@ async def load(interaction: discord.Interaction):
         return
     raids = {}
     try:
-        async for message in channel.history(limit=None, oldest_first=True):
+        after = await imported_at(interaction.guild_id)
+        if after:
+            after = after.replace(tzinfo=timezone.utc)
+        async for message in channel.history(limit=None, after=after, oldest_first=True):
             found = read_raid(message)
             if found:
                 raids.setdefault(found[0], set()).update(found[1])
@@ -1662,6 +1826,32 @@ async def load(interaction: discord.Interaction):
         summary += "\n⚠️ This channel isn't in the category you gave me."
     extra = {"view": LoadConfirm(raids)} if new else {}
     await interaction.followup.send(summary, file=report, ephemeral=True, **extra)
+
+
+@client.tree.command(name="import", description="Import totals from crusher's leaderboard (owner only)")
+@app_commands.describe(link="Copy Message Link of the leaderboard")
+@app_commands.guild_only()
+async def import_board(interaction: discord.Interaction, link: str):
+    if not is_owner(interaction.user.id):
+        await interaction.response.send_message("❌ Only the owner can do that.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        channel_id, message_id = [int(part) for part in link.strip().rstrip("/").split("/")[-2:]]
+        channel = interaction.guild.get_channel_or_thread(channel_id)
+        message = await channel.fetch_message(message_id)
+    except Exception:
+        await interaction.followup.send("I can't open that message. Check the link and my access.", ephemeral=True)
+        return
+    board = {"helps": {}, "pages": set(), "total": 1}
+    read_page(board, message)
+    if not board["helps"]:
+        await interaction.followup.send("I couldn't read any rankings in that message.", ephemeral=True)
+        return
+    boards[message_id] = board
+    view = ImportRead(message_id)
+    await interaction.channel.send(view.status(), view=view)
+    await interaction.followup.send("Started. Now flip through the leaderboard.", ephemeral=True)
 
 
 @client.tree.error
