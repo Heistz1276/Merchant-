@@ -140,33 +140,60 @@ async def transfer_rc(guild_id, from_id, to_id, amount, limit):
     if amount > limit:
         return None
 
+    # Merchant coins are spent first, and the crusher coins pay the rest
+    await balances.update_one(sender, {"$setOnInsert": {"rc": 0}}, upsert=True)
+    have = {"$max": [{"$ifNull": ["$rc", 0]}, 0]}
     # Check and take in one step, so spam-clicking can't spend the same RC twice
     row = await balances.find_one_and_update(
-        {**sender, "rc": {"$gte": amount},
+        {**sender,
          "$or": [{"dailyDate": {"$ne": day}}, {"dailySent": {"$lte": limit - amount}}]},
-        [{"$set": {
-            "rc": {"$subtract": ["$rc", amount]},
-            "dailySent": {"$cond": [{"$eq": ["$dailyDate", day]},
-                                    {"$add": ["$dailySent", amount]}, amount]},
-            "dailyDate": day,
-        }}],
+        [{"$set": {"taken": {"$min": [have, amount]}}},
+         {"$set": {
+             "rc": {"$subtract": [{"$ifNull": ["$rc", 0]}, "$taken"]},
+             "dailySent": {"$cond": [{"$eq": ["$dailyDate", day]},
+                                     {"$add": ["$dailySent", amount]}, amount]},
+             "dailyDate": day,
+         }}],
         return_document=ReturnDocument.AFTER,
     )
     if row is None:
         return None
+    local = row["taken"]
+    remote = amount - local
+    give_back = {"$inc": {"rc": local, "dailySent": -amount}}
 
+    order, pending = uuid.uuid4().hex, None
     try:
+        if remote:
+            charged = False
+            if use_api():
+                pending = {"_id": order, "userId": str(from_id), "amount": remote,
+                           "at": datetime.now(timezone.utc)}
+                await shop_orders.insert_one(pending)
+                charged, _ = await api_change("purchase", from_id, remote, order, "RC transfer")
+            if not charged:
+                if pending:
+                    await shop_orders.delete_one({"_id": order})
+                await balances.update_one(sender, give_back)
+                return None
+            await shop_orders.delete_one({"_id": order})
         received = await balances.find_one_and_update(
             receiver, {"$inc": {"rc": amount}}, upsert=True,
             return_document=ReturnDocument.AFTER)
     except Exception:
         # Give it back if the other person couldn't be paid
-        await balances.update_one(sender, {"$inc": {"rc": amount, "dailySent": -amount}})
+        await balances.update_one(sender, give_back)
+        if pending:
+            try:
+                await shop_orders.update_one({"_id": order}, {"$setOnInsert": pending}, upsert=True)
+                await undo_order(pending)
+            except Exception as error:  # settle_orders tries again later
+                print(f"Order {order} still needs a refund:", error)
         raise
 
     await write_log(sender, -amount, row["rc"], from_id)
     await write_log(receiver, amount, received["rc"], from_id)
-    return row["rc"]
+    return (await get_wallet(guild_id, from_id))[0]
 
 
 # ==================== shop: settings and text commands
@@ -1454,7 +1481,7 @@ class GuardedTree(app_commands.CommandTree):
         return await allowed(interaction)
 
 
-BIG_CARD_SECONDS = 5  # the "Richie Rich" and expired cards delete themselves
+BIG_CARD_SECONDS = 5  # expired and cancelled cards delete themselves
 
 
 def richie(trying, balance):
@@ -1537,7 +1564,7 @@ class ConfirmView(GuardedView):
             new_balance = await transfer_rc(
                 self.guild_id, self.sender.id, self.target.id, self.amount, DAILY_LIMIT)
             if new_balance is None:  # balance or limit changed while waiting
-                wallet = await get_wallet(self.guild_id, self.sender.id, api=False)
+                wallet = await get_wallet(self.guild_id, self.sender.id)
                 result = problem(*wallet, self.amount) or notice("⚠️ Transfer Failed", "Please try again.")
             else:
                 result = notice(
@@ -1546,7 +1573,7 @@ class ConfirmView(GuardedView):
                     f"{self.sender.mention} now has `{new_balance} RC`.\n-# Transfers are final.",
                     discord.Colour.green())
             shown = await interaction.edit_original_response(view=result)
-            if new_balance is None:
+            if new_balance is None and wallet[0] >= self.amount:  # Richie Rich stays
                 await shown.delete(delay=BIG_CARD_SECONDS)
         except Exception as error:
             print("Transfer failed:", error)
@@ -1586,10 +1613,12 @@ async def start_transfer(client, message, target_id, amount):
     if target.bot:
         return await say("❌ You can't give RC to a bot.")
 
-    balance, sent, infinite = await get_wallet(message.guild.id, message.author.id, api=False)
+    balance, sent, infinite = await get_wallet(message.guild.id, message.author.id)
     refusal = problem(balance, sent, infinite or is_owner(message.author.id), amount)
     if refusal:
-        await message.reply(view=refusal, mention_author=False, delete_after=BIG_CARD_SECONDS)
+        stays = balance < amount  # the Richie Rich card is never deleted
+        await message.reply(view=refusal, mention_author=False,
+                            delete_after=None if stays else BIG_CARD_SECONDS)
         return
 
     view = ConfirmView(message.guild.id, message.author, target, amount, balance, sent, infinite)
@@ -2810,7 +2839,7 @@ async def on_tree_error(interaction, error):
 
 
 # ==================== The Raid Store
-STORE_PERIOD = 7 * 24 * 60 * 60  # the shop resets every week
+STORE_PERIOD = 3 * 24 * 60 * 60  # the shop resets every 3 days
 STORE_TZ = timezone(timedelta(hours=5, minutes=30))  # India time
 # so the reset is Monday 00:00 in STORE_TZ
 WEEK_OFFSET = 4 * 24 * 60 * 60 - int(STORE_TZ.utcoffset(None).total_seconds())
@@ -3140,7 +3169,7 @@ POLICY = """## 📜 Policy and Terms
 ### Buying
 - All purchases are final. No refunds or exchanges.
 - Check the item and quantity before you confirm.
-- Stock is limited, shared by the server and restocked weekly.
+- Stock is limited, shared by the server and restocked every 3 days.
 ### Autopay
 - Buys **1** of the item as soon as you can afford it and it is in stock.
 - You never pay more than the full price shown when you turn it on.
@@ -3193,18 +3222,15 @@ async def offer(interaction, index, period, typed):
     left = (await get_stock(interaction.guild_id, period))[index]
     rc, _, infinite = await get_wallet(interaction.guild_id, interaction.user.id)
     total = price * quantity
-    poor = False
     if left < 1:
         view = sold_out(name, period)
     elif quantity > left:
         view = notice("Not Enough Stock", f"Only `{left}` of **{name}** left.")
     elif not infinite and rc < total:
-        view, poor = richie(f"buy {quantity} × **{name}** for `{total} RC`", rc), True
+        view = richie(f"buy {quantity} × **{name}** for `{total} RC`", rc)
     else:
         view = BuyConfirm(interaction.user.id, index, period, quantity, "∞" if infinite else rc, left, price)
-    shown = await interaction.followup.send(view=view, ephemeral=True, wait=True)
-    if poor:
-        await shown.delete(delay=BIG_CARD_SECONDS)
+    await interaction.followup.send(view=view, ephemeral=True)
 
 
 async def purchase(guild_id, user_id, index, quantity, period, price):
@@ -3689,9 +3715,8 @@ class BuyConfirm(GuardedView):
             return
         if status == "poor":
             rc, _, _ = await get_wallet(interaction.guild_id, self.user_id)
-            shown = await interaction.edit_original_response(view=richie(
+            await interaction.edit_original_response(view=richie(
                 f"buy {self.quantity} × **{name}** for `{self.price * self.quantity} RC`", rc))
-            await shown.delete(delay=BIG_CARD_SECONDS)
             return
         if status != "ok":
             reason = {"expired": "The shop reset. No RC was taken.",
@@ -3821,7 +3846,7 @@ async def before_rotate():
     await client.wait_until_ready()
 
 
-# Fires right at 00:00: new stock and sale on Monday, sale removed on Tuesday
+# Fires right at 00:00: new stock and sale every 3 days, sale removed a day later
 @tasks.loop(time=clock(0, 0, tzinfo=STORE_TZ))
 async def midnight_restock():
     await asyncio.sleep(1)  # make sure the new day has started
